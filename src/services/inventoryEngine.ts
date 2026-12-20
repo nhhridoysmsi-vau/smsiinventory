@@ -1,0 +1,1187 @@
+import {
+  doc,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  writeBatch,
+  collection,
+  getDoc,
+} from 'firebase/firestore';
+import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  InventoryItem,
+  InventoryTransaction,
+  MasterRecord,
+  MasterType,
+  MeasurementUnit,
+  StockBalance,
+  StockVerification,
+  TxStatus,
+  TxType,
+  UserProfile,
+} from '../types/erp';
+import {
+  buildBalanceId,
+  DEFAULT_SYSTEM_UNITS,
+  getConversionFactor,
+  getDhakaNow,
+  makeSafeId,
+  makeTxNumber,
+  scaleMoney,
+  scaleQty,
+  unscaleQty,
+} from '../utils/units';
+
+export interface AuditInput {
+  user: UserProfile;
+  action: string;
+  entityType: string;
+  entityId?: string;
+  summary: string;
+  prevValue?: string;
+  newValue?: string;
+  reason?: string;
+}
+
+export async function logAudit(input: AuditInput): Promise<void> {
+  const logId = makeSafeId('aud');
+  try {
+    await setDoc(doc(db, 'auditLogs', logId), {
+      userId: input.user.uid,
+      userName: input.user.fullName,
+      userRole: input.user.role,
+      action: input.action.slice(0, 80),
+      entityType: input.entityType.slice(0, 64),
+      ...(input.entityId ? { entityId: input.entityId.slice(0, 128) } : {}),
+      summary: input.summary.slice(0, 500),
+      ...(input.prevValue ? { prevValue: input.prevValue.slice(0, 1000) } : {}),
+      ...(input.newValue ? { newValue: input.newValue.slice(0, 1000) } : {}),
+      ...(input.reason ? { reason: input.reason.slice(0, 400) } : {}),
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn('Audit log write warning:', err);
+  }
+}
+
+export async function createInAppNotification(payload: {
+  type: string;
+  title: string;
+  titleEn?: string;
+  message: string;
+  messageEn?: string;
+  severity: 'info' | 'warning' | 'critical' | 'success';
+  targetRole?: string;
+  entityType?: string;
+  entityId?: string;
+  createdBy?: string;
+}): Promise<void> {
+  const notifId = makeSafeId('ntf');
+  try {
+    await setDoc(doc(db, 'notifications', notifId), {
+      type: payload.type.slice(0, 48),
+      title: payload.title.slice(0, 160),
+      ...(payload.titleEn ? { titleEn: payload.titleEn.slice(0, 160) } : {}),
+      message: payload.message.slice(0, 500),
+      ...(payload.messageEn ? { messageEn: payload.messageEn.slice(0, 500) } : {}),
+      severity: payload.severity,
+      ...(payload.targetRole ? { targetRole: payload.targetRole } : {}),
+      ...(payload.entityType ? { entityType: payload.entityType } : {}),
+      ...(payload.entityId ? { entityId: payload.entityId } : {}),
+      isRead: false,
+      readBy: [],
+      ...(payload.createdBy ? { createdBy: payload.createdBy } : {}),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn('Notification write warning:', err);
+  }
+}
+
+function emptyBalanceBase(item: InventoryItem, locationId: string, locationName: string) {
+  return {
+    itemId: item.id,
+    itemCode: item.sku,
+    itemName: item.name,
+    unit: item.baseUnitCode,
+    locationId,
+    locationName,
+    openingScaled: 0,
+    purchasedScaled: 0,
+    issuedScaled: 0,
+    returnedGoodScaled: 0,
+    returnedDamagedScaled: 0,
+    transferInScaled: 0,
+    transferOutScaled: 0,
+    damagedScaled: 0,
+    lostScaled: 0,
+    consumedScaled: 0,
+    adjustmentScaled: 0,
+    usableScaled: 0,
+    damagedBucketScaled: 0,
+    outstandingReturnableScaled: 0,
+    version: 1,
+    updatedAt: serverTimestamp(),
+  };
+}
+
+function num(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+}
+
+export interface PurchaseLineInput {
+  item: InventoryItem;
+  qty: number;
+  enteredUnit: string;
+  unitPrice: number;
+}
+
+export async function postPurchaseBatch(params: {
+  user: UserProfile;
+  txGroupId: string; // idempotency base ID
+  date: string;
+  time: string;
+  invoiceNo?: string;
+  supplierId?: string;
+  supplierName: string;
+  locationId: string;
+  locationName: string;
+  paymentStatus: 'paid' | 'partial' | 'due';
+  paymentMethod: string;
+  attachmentUrl?: string;
+  notes?: string;
+  lines: PurchaseLineInput[];
+}): Promise<string[]> {
+  const createdIds: string[] = [];
+  const baseTxNo = makeTxNumber('PUR');
+
+  for (let i = 0; i < params.lines.length; i++) {
+    const line = params.lines[i];
+    if (line.qty <= 0) continue;
+    const txId = `${params.txGroupId}_L${i}`.slice(0, 120);
+    const factor = getConversionFactor(line.enteredUnit, line.item.baseUnitCode, line.item.alternateUnits);
+    const baseQtyScaled = scaleQty(line.qty * factor);
+    const enteredQtyScaled = scaleQty(line.qty);
+    const unitPriceScaled = scaleMoney(line.unitPrice);
+    const totalAmountScaled = scaleMoney(line.qty * line.unitPrice);
+    const balId = buildBalanceId(line.item.id, params.locationId);
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const txRef = doc(db, 'transactions', txId);
+        const balRef = doc(db, 'stockBalances', balId);
+        const itemRef = doc(db, 'items', line.item.id);
+
+        const existingTx = await tx.get(txRef);
+        if (existingTx.exists()) {
+          throw new Error(`DUPLICATE_TX:${txId}`);
+        }
+        const balSnap = await tx.get(balRef);
+
+        const txDoc = {
+          txNumber: params.lines.length > 1 ? `${baseTxNo}-${i + 1}` : baseTxNo,
+          type: TxType.PURCHASE,
+          date: params.date,
+          time: params.time,
+          ...(params.invoiceNo ? { invoiceNo: params.invoiceNo.slice(0, 80) } : {}),
+          itemId: line.item.id,
+          itemCode: line.item.sku,
+          itemName: line.item.name,
+          categoryName: line.item.categoryName || '',
+          unit: line.item.baseUnitCode,
+          enteredUnit: line.enteredUnit,
+          enteredQtyScaled,
+          qtyScaled: baseQtyScaled,
+          conversionFactor: factor,
+          unitPriceScaled,
+          totalAmountScaled,
+          destLocationId: params.locationId,
+          destLocationName: params.locationName,
+          ...(params.supplierId ? { supplierId: params.supplierId } : {}),
+          supplierName: params.supplierName.slice(0, 140),
+          paymentStatus: params.paymentStatus,
+          paymentMethod: params.paymentMethod.slice(0, 40),
+          ...(params.attachmentUrl ? { attachmentUrl: params.attachmentUrl.slice(0, 500) } : {}),
+          ...(params.notes ? { notes: params.notes.slice(0, 600) } : {}),
+          status: TxStatus.POSTED,
+          createdBy: params.user.uid,
+          createdByName: params.user.fullName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+
+        tx.set(txRef, txDoc);
+
+        if (!balSnap.exists()) {
+          tx.set(balRef, {
+            ...emptyBalanceBase(line.item, params.locationId, params.locationName),
+            purchasedScaled: baseQtyScaled,
+            usableScaled: baseQtyScaled,
+          });
+        } else {
+          const cur = balSnap.data() as StockBalance;
+          tx.update(balRef, {
+            itemName: line.item.name,
+            locationName: params.locationName,
+            purchasedScaled: num(cur.purchasedScaled) + baseQtyScaled,
+            usableScaled: num(cur.usableScaled) + baseQtyScaled,
+            version: num(cur.version) + 1,
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        if (!line.item.hasTransactions) {
+          tx.update(itemRef, { hasTransactions: true, updatedAt: serverTimestamp() });
+        }
+      });
+      createdIds.push(txId);
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('DUPLICATE_TX:')) throw err;
+      handleFirestoreError(err, OperationType.WRITE, `transactions/${txId}`);
+    }
+  }
+
+  await logAudit({
+    user: params.user,
+    action: 'PURCHASE_POSTED',
+    entityType: 'transaction',
+    entityId: createdIds[0],
+    summary: `ক্রয় এন্ট্রি সম্পন্ন: ${params.supplierName} (${params.lines.length} আইটেম, ইনভয়েস: ${params.invoiceNo || '—'})`,
+  });
+
+  return createdIds;
+}
+
+export async function postOpeningStock(params: {
+  user: UserProfile;
+  txId: string;
+  date: string;
+  time: string;
+  item: InventoryItem;
+  qty: number;
+  enteredUnit: string;
+  locationId: string;
+  locationName: string;
+  openingValue?: number;
+  notes?: string;
+}): Promise<string> {
+  const factor = getConversionFactor(params.enteredUnit, params.item.baseUnitCode, params.item.alternateUnits);
+  const baseQtyScaled = scaleQty(params.qty * factor);
+  const balId = buildBalanceId(params.item.id, params.locationId);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const txRef = doc(db, 'transactions', params.txId);
+      const balRef = doc(db, 'stockBalances', balId);
+      const itemRef = doc(db, 'items', params.item.id);
+      const existingTx = await tx.get(txRef);
+      if (existingTx.exists()) throw new Error(`DUPLICATE_TX:${params.txId}`);
+      const balSnap = await tx.get(balRef);
+
+      tx.set(txRef, {
+        txNumber: makeTxNumber('OPN'),
+        type: TxType.OPENING,
+        date: params.date,
+        time: params.time,
+        itemId: params.item.id,
+        itemCode: params.item.sku,
+        itemName: params.item.name,
+        categoryName: params.item.categoryName || '',
+        unit: params.item.baseUnitCode,
+        enteredUnit: params.enteredUnit,
+        enteredQtyScaled: scaleQty(params.qty),
+        qtyScaled: baseQtyScaled,
+        conversionFactor: factor,
+        totalAmountScaled: scaleMoney(params.openingValue || 0),
+        destLocationId: params.locationId,
+        destLocationName: params.locationName,
+        ...(params.notes ? { notes: params.notes.slice(0, 600) } : {}),
+        status: TxStatus.POSTED,
+        createdBy: params.user.uid,
+        createdByName: params.user.fullName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      if (!balSnap.exists()) {
+        tx.set(balRef, {
+          ...emptyBalanceBase(params.item, params.locationId, params.locationName),
+          openingScaled: baseQtyScaled,
+          usableScaled: baseQtyScaled,
+        });
+      } else {
+        const cur = balSnap.data() as StockBalance;
+        tx.update(balRef, {
+          openingScaled: num(cur.openingScaled) + baseQtyScaled,
+          usableScaled: num(cur.usableScaled) + baseQtyScaled,
+          version: num(cur.version) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (!params.item.hasTransactions) {
+        tx.update(itemRef, { hasTransactions: true, updatedAt: serverTimestamp() });
+      }
+    });
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('DUPLICATE_TX:')) throw err;
+    handleFirestoreError(err, OperationType.WRITE, `transactions/${params.txId}`);
+  }
+
+  await logAudit({
+    user: params.user,
+    action: 'OPENING_STOCK_POSTED',
+    entityType: 'transaction',
+    entityId: params.txId,
+    summary: `ওপেনিং স্টক যুক্ত: ${params.item.name} (${params.qty} ${params.enteredUnit}) @ ${params.locationName}`,
+  });
+
+  return params.txId;
+}
+
+export interface IssueLineInput {
+  item: InventoryItem;
+  qty: number;
+  enteredUnit: string;
+}
+
+export async function postIssueBatch(params: {
+  user: UserProfile;
+  txGroupId: string;
+  date: string;
+  time: string;
+  challanNo: string;
+  locationId: string;
+  locationName: string;
+  recipientName: string;
+  vesselId?: string;
+  vesselName?: string;
+  ghatId?: string;
+  ghatName?: string;
+  departmentName?: string;
+  purpose?: string;
+  expectedReturnDate?: string;
+  receiverAck?: string;
+  notes?: string;
+  lines: IssueLineInput[];
+}): Promise<string[]> {
+  const createdIds: string[] = [];
+
+  // Single Firestore transaction across all lines guarantees zero partial issues and zero race-condition over-issue!
+  try {
+    await runTransaction(db, async (tx) => {
+      // Phase 1: ALL reads first
+      const reads: Array<{
+        line: IssueLineInput;
+        txId: string;
+        factor: number;
+        baseQtyScaled: number;
+        balId: string;
+        existingBal: StockBalance | null;
+      }> = [];
+
+      for (let i = 0; i < params.lines.length; i++) {
+        const line = params.lines[i];
+        if (line.qty <= 0) continue;
+        const txId = `${params.txGroupId}_L${i}`.slice(0, 120);
+        const factor = getConversionFactor(line.enteredUnit, line.item.baseUnitCode, line.item.alternateUnits);
+        const baseQtyScaled = scaleQty(line.qty * factor);
+        const balId = buildBalanceId(line.item.id, params.locationId);
+
+        const existingTx = await tx.get(doc(db, 'transactions', txId));
+        if (existingTx.exists()) {
+          throw new Error(`DUPLICATE_TX:${txId}`);
+        }
+        const balSnap = await tx.get(doc(db, 'stockBalances', balId));
+        const existingBal = balSnap.exists() ? (balSnap.data() as StockBalance) : null;
+        const avail = existingBal ? num(existingBal.usableScaled) : 0;
+
+        if (avail < baseQtyScaled) {
+          throw new Error(
+            `INSUFFICIENT_STOCK: ${line.item.name} — মজুদ ${unscaleQty(avail)} ${line.item.baseUnitCode}, প্রয়োজন ${unscaleQty(baseQtyScaled)} ${line.item.baseUnitCode}`
+          );
+        }
+
+        reads.push({ line, txId, factor, baseQtyScaled, balId, existingBal });
+      }
+
+      // Phase 2: ALL writes after validation passes
+      for (let i = 0; i < reads.length; i++) {
+        const r = reads[i];
+        const cur = r.existingBal!;
+        const txDoc = {
+          txNumber: reads.length > 1 ? `${params.challanNo}-${i + 1}` : params.challanNo,
+          type: TxType.ISSUE,
+          date: params.date,
+          time: params.time,
+          challanNo: params.challanNo.slice(0, 80),
+          itemId: r.line.item.id,
+          itemCode: r.line.item.sku,
+          itemName: r.line.item.name,
+          categoryName: r.line.item.categoryName || '',
+          unit: r.line.item.baseUnitCode,
+          enteredUnit: r.line.enteredUnit,
+          enteredQtyScaled: scaleQty(r.line.qty),
+          qtyScaled: r.baseQtyScaled,
+          conversionFactor: r.factor,
+          sourceLocationId: params.locationId,
+          sourceLocationName: params.locationName,
+          recipientName: params.recipientName.slice(0, 140),
+          ...(params.vesselId ? { vesselId: params.vesselId } : {}),
+          ...(params.vesselName ? { vesselName: params.vesselName.slice(0, 140) } : {}),
+          ...(params.ghatId ? { ghatId: params.ghatId } : {}),
+          ...(params.ghatName ? { ghatName: params.ghatName.slice(0, 140) } : {}),
+          ...(params.departmentName ? { departmentName: params.departmentName.slice(0, 140) } : {}),
+          ...(params.purpose ? { purpose: params.purpose.slice(0, 300) } : {}),
+          ...(params.expectedReturnDate ? { expectedReturnDate: params.expectedReturnDate } : {}),
+          ...(params.receiverAck ? { receiverAck: params.receiverAck.slice(0, 160) } : {}),
+          ...(params.notes ? { notes: params.notes.slice(0, 600) } : {}),
+          isReturnable: r.line.item.isReturnable,
+          returnedQtyScaled: 0,
+          status: TxStatus.POSTED,
+          createdBy: params.user.uid,
+          createdByName: params.user.fullName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+
+        tx.set(doc(db, 'transactions', r.txId), txDoc);
+        tx.update(doc(db, 'stockBalances', r.balId), {
+          issuedScaled: num(cur.issuedScaled) + r.baseQtyScaled,
+          usableScaled: num(cur.usableScaled) - r.baseQtyScaled,
+          outstandingReturnableScaled: r.line.item.isReturnable
+            ? num(cur.outstandingReturnableScaled) + r.baseQtyScaled
+            : num(cur.outstandingReturnableScaled),
+          version: num(cur.version) + 1,
+          updatedAt: serverTimestamp(),
+        });
+
+        if (!r.line.item.hasTransactions) {
+          tx.update(doc(db, 'items', r.line.item.id), {
+            hasTransactions: true,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        createdIds.push(r.txId);
+      }
+    });
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message.startsWith('INSUFFICIENT_STOCK:') || err.message.startsWith('DUPLICATE_TX:'))
+    ) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.WRITE, 'transactions/issue');
+  }
+
+  // Trigger low stock alert asynchronously if needed
+  await logAudit({
+    user: params.user,
+    action: 'ISSUE_POSTED',
+    entityType: 'transaction',
+    entityId: createdIds[0],
+    summary: `মালামাল ইস্যু চালান ${params.challanNo}: ${params.recipientName}${params.vesselName ? ` · ${params.vesselName}` : ''} (${params.lines.length} আইটেম)`,
+  });
+
+  return createdIds;
+}
+
+export async function postMaterialReturn(params: {
+  user: UserProfile;
+  txId: string;
+  date: string;
+  time: string;
+  issueTx: InventoryTransaction;
+  item: InventoryItem;
+  qty: number;
+  condition: 'good' | 'used' | 'damaged' | 'unusable';
+  destLocationId: string;
+  destLocationName: string;
+  returnedBy: string;
+  notes?: string;
+}): Promise<string> {
+  const qtyScaled = scaleQty(params.qty);
+  const destBalId = buildBalanceId(params.item.id, params.destLocationId);
+  const origBalId = buildBalanceId(params.item.id, params.issueTx.sourceLocationId || params.destLocationId);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const txRef = doc(db, 'transactions', params.txId);
+      const issueRef = doc(db, 'transactions', params.issueTx.id);
+      const destBalRef = doc(db, 'stockBalances', destBalId);
+      const origBalRef = doc(db, 'stockBalances', origBalId);
+
+      const dup = await tx.get(txRef);
+      if (dup.exists()) throw new Error(`DUPLICATE_TX:${params.txId}`);
+
+      const issueSnap = await tx.get(issueRef);
+      if (!issueSnap.exists()) throw new Error('মূল ইস্যু চালান পাওয়া যায়নি।');
+      const liveIssue = issueSnap.data() as InventoryTransaction;
+      const alreadyReturned = num(liveIssue.returnedQtyScaled);
+      const outstanding = num(liveIssue.qtyScaled) - alreadyReturned;
+
+      if (qtyScaled > outstanding) {
+        throw new Error(
+          `EXCEEDS_OUTSTANDING: বাকি রয়েছে ${unscaleQty(outstanding)} ${liveIssue.unit}, কিন্তু রিটার্ন দেওয়া হয়েছে ${params.qty} ${liveIssue.unit}`
+        );
+      }
+
+      const destSnap = await tx.get(destBalRef);
+      const origSnap = destBalId === origBalId ? destSnap : await tx.get(origBalRef);
+
+      const isGood = params.condition === 'good' || params.condition === 'used';
+
+      tx.set(txRef, {
+        txNumber: makeTxNumber('RET'),
+        type: TxType.RETURN,
+        date: params.date,
+        time: params.time,
+        refTxId: params.issueTx.id,
+        challanNo: params.issueTx.challanNo || params.issueTx.txNumber,
+        itemId: params.item.id,
+        itemCode: params.item.sku,
+        itemName: params.item.name,
+        categoryName: params.item.categoryName || '',
+        unit: params.item.baseUnitCode,
+        enteredUnit: params.item.baseUnitCode,
+        enteredQtyScaled: qtyScaled,
+        qtyScaled,
+        conversionFactor: 1,
+        destLocationId: params.destLocationId,
+        destLocationName: params.destLocationName,
+        recipientName: params.returnedBy.slice(0, 140),
+        ...(params.issueTx.vesselName ? { vesselName: params.issueTx.vesselName } : {}),
+        ...(params.issueTx.ghatName ? { ghatName: params.issueTx.ghatName } : {}),
+        condition: params.condition,
+        ...(params.notes ? { notes: params.notes.slice(0, 600) } : {}),
+        status: TxStatus.POSTED,
+        createdBy: params.user.uid,
+        createdByName: params.user.fullName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.update(issueRef, {
+        returnedQtyScaled: alreadyReturned + qtyScaled,
+        updatedAt: serverTimestamp(),
+      });
+
+      if (destBalId === origBalId) {
+        const cur = destSnap.exists()
+          ? (destSnap.data() as StockBalance)
+          : null;
+        if (!cur) {
+          tx.set(destBalRef, {
+            ...emptyBalanceBase(params.item, params.destLocationId, params.destLocationName),
+            returnedGoodScaled: isGood ? qtyScaled : 0,
+            returnedDamagedScaled: isGood ? 0 : qtyScaled,
+            usableScaled: isGood ? qtyScaled : 0,
+            damagedBucketScaled: isGood ? 0 : qtyScaled,
+          });
+        } else {
+          tx.update(destBalRef, {
+            returnedGoodScaled: isGood ? num(cur.returnedGoodScaled) + qtyScaled : num(cur.returnedGoodScaled),
+            returnedDamagedScaled: !isGood ? num(cur.returnedDamagedScaled) + qtyScaled : num(cur.returnedDamagedScaled),
+            usableScaled: isGood ? num(cur.usableScaled) + qtyScaled : num(cur.usableScaled),
+            damagedBucketScaled: !isGood ? num(cur.damagedBucketScaled) + qtyScaled : num(cur.damagedBucketScaled),
+            outstandingReturnableScaled: liveIssue.isReturnable
+              ? Math.max(0, num(cur.outstandingReturnableScaled) - qtyScaled)
+              : num(cur.outstandingReturnableScaled),
+            version: num(cur.version) + 1,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else {
+        if (origSnap.exists() && liveIssue.isReturnable) {
+          const origCur = origSnap.data() as StockBalance;
+          tx.update(origBalRef, {
+            outstandingReturnableScaled: Math.max(0, num(origCur.outstandingReturnableScaled) - qtyScaled),
+            version: num(origCur.version) + 1,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        if (!destSnap.exists()) {
+          tx.set(destBalRef, {
+            ...emptyBalanceBase(params.item, params.destLocationId, params.destLocationName),
+            returnedGoodScaled: isGood ? qtyScaled : 0,
+            returnedDamagedScaled: isGood ? 0 : qtyScaled,
+            usableScaled: isGood ? qtyScaled : 0,
+            damagedBucketScaled: isGood ? 0 : qtyScaled,
+          });
+        } else {
+          const dCur = destSnap.data() as StockBalance;
+          tx.update(destBalRef, {
+            returnedGoodScaled: isGood ? num(dCur.returnedGoodScaled) + qtyScaled : num(dCur.returnedGoodScaled),
+            returnedDamagedScaled: !isGood ? num(dCur.returnedDamagedScaled) + qtyScaled : num(dCur.returnedDamagedScaled),
+            usableScaled: isGood ? num(dCur.usableScaled) + qtyScaled : num(dCur.usableScaled),
+            damagedBucketScaled: !isGood ? num(dCur.damagedBucketScaled) + qtyScaled : num(dCur.damagedBucketScaled),
+            version: num(dCur.version) + 1,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+    });
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message.startsWith('EXCEEDS_OUTSTANDING:') || err.message.startsWith('DUPLICATE_TX:'))
+    ) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.WRITE, `transactions/${params.txId}`);
+  }
+
+  await logAudit({
+    user: params.user,
+    action: 'RETURN_POSTED',
+    entityType: 'transaction',
+    entityId: params.txId,
+    summary: `রিটার্ন এন্ট্রি: ${params.item.name} (${params.qty} ${params.item.baseUnitCode}, অবস্থা: ${params.condition}) — চালান: ${params.issueTx.challanNo || params.issueTx.txNumber}`,
+  });
+
+  return params.txId;
+}
+
+export async function postStockTransfer(params: {
+  user: UserProfile;
+  txId: string;
+  date: string;
+  time: string;
+  item: InventoryItem;
+  qty: number;
+  enteredUnit: string;
+  sourceLocationId: string;
+  sourceLocationName: string;
+  destLocationId: string;
+  destLocationName: string;
+  receiverAck?: string;
+  notes?: string;
+}): Promise<string> {
+  if (params.sourceLocationId === params.destLocationId) {
+    throw new Error('SAME_LOCATION');
+  }
+  const factor = getConversionFactor(params.enteredUnit, params.item.baseUnitCode, params.item.alternateUnits);
+  const baseQtyScaled = scaleQty(params.qty * factor);
+  const srcBalId = buildBalanceId(params.item.id, params.sourceLocationId);
+  const dstBalId = buildBalanceId(params.item.id, params.destLocationId);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const txRef = doc(db, 'transactions', params.txId);
+      const srcRef = doc(db, 'stockBalances', srcBalId);
+      const dstRef = doc(db, 'stockBalances', dstBalId);
+
+      const dup = await tx.get(txRef);
+      if (dup.exists()) throw new Error(`DUPLICATE_TX:${params.txId}`);
+
+      const srcSnap = await tx.get(srcRef);
+      const dstSnap = await tx.get(dstRef);
+
+      const srcCur = srcSnap.exists() ? (srcSnap.data() as StockBalance) : null;
+      const avail = srcCur ? num(srcCur.usableScaled) : 0;
+      if (avail < baseQtyScaled) {
+        throw new Error(
+          `INSUFFICIENT_STOCK: ${params.item.name} — উৎস গুদামে মজুদ ${unscaleQty(avail)} ${params.item.baseUnitCode}`
+        );
+      }
+
+      tx.set(txRef, {
+        txNumber: makeTxNumber('TRF'),
+        type: TxType.TRANSFER,
+        date: params.date,
+        time: params.time,
+        itemId: params.item.id,
+        itemCode: params.item.sku,
+        itemName: params.item.name,
+        categoryName: params.item.categoryName || '',
+        unit: params.item.baseUnitCode,
+        enteredUnit: params.enteredUnit,
+        enteredQtyScaled: scaleQty(params.qty),
+        qtyScaled: baseQtyScaled,
+        conversionFactor: factor,
+        sourceLocationId: params.sourceLocationId,
+        sourceLocationName: params.sourceLocationName,
+        destLocationId: params.destLocationId,
+        destLocationName: params.destLocationName,
+        ...(params.receiverAck ? { receiverAck: params.receiverAck.slice(0, 160) } : {}),
+        ...(params.notes ? { notes: params.notes.slice(0, 600) } : {}),
+        status: TxStatus.POSTED,
+        createdBy: params.user.uid,
+        createdByName: params.user.fullName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.update(srcRef, {
+        transferOutScaled: num(srcCur!.transferOutScaled) + baseQtyScaled,
+        usableScaled: num(srcCur!.usableScaled) - baseQtyScaled,
+        version: num(srcCur!.version) + 1,
+        updatedAt: serverTimestamp(),
+      });
+
+      if (!dstSnap.exists()) {
+        tx.set(dstRef, {
+          ...emptyBalanceBase(params.item, params.destLocationId, params.destLocationName),
+          transferInScaled: baseQtyScaled,
+          usableScaled: baseQtyScaled,
+        });
+      } else {
+        const dstCur = dstSnap.data() as StockBalance;
+        tx.update(dstRef, {
+          transferInScaled: num(dstCur.transferInScaled) + baseQtyScaled,
+          usableScaled: num(dstCur.usableScaled) + baseQtyScaled,
+          version: num(dstCur.version) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message.startsWith('INSUFFICIENT_STOCK:') || err.message.startsWith('DUPLICATE_TX:'))
+    ) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.WRITE, `transactions/${params.txId}`);
+  }
+
+  await logAudit({
+    user: params.user,
+    action: 'TRANSFER_POSTED',
+    entityType: 'transaction',
+    entityId: params.txId,
+    summary: `ট্রান্সফার: ${params.item.name} (${params.qty} ${params.enteredUnit}) ${params.sourceLocationName} → ${params.destLocationName}`,
+  });
+
+  return params.txId;
+}
+
+export async function postLossOrDamage(params: {
+  user: UserProfile;
+  txId: string;
+  date: string;
+  time: string;
+  type: TxType.DAMAGE | TxType.LOST | TxType.UNUSABLE | TxType.CONSUMED | TxType.WRITE_OFF;
+  item: InventoryItem;
+  qty: number;
+  locationId: string;
+  locationName: string;
+  recipientName?: string;
+  purpose: string;
+  attachmentUrl?: string;
+  notes?: string;
+}): Promise<string> {
+  const qtyScaled = scaleQty(params.qty);
+  const balId = buildBalanceId(params.item.id, params.locationId);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const txRef = doc(db, 'transactions', params.txId);
+      const balRef = doc(db, 'stockBalances', balId);
+      const dup = await tx.get(txRef);
+      if (dup.exists()) throw new Error(`DUPLICATE_TX:${params.txId}`);
+
+      const balSnap = await tx.get(balRef);
+      const cur = balSnap.exists() ? (balSnap.data() as StockBalance) : null;
+      const avail = cur ? num(cur.usableScaled) : 0;
+      if (avail < qtyScaled) {
+        throw new Error(
+          `INSUFFICIENT_STOCK: ${params.item.name} — মজুদ ${unscaleQty(avail)} ${params.item.baseUnitCode}`
+        );
+      }
+
+      tx.set(txRef, {
+        txNumber: makeTxNumber('DMG'),
+        type: params.type,
+        date: params.date,
+        time: params.time,
+        itemId: params.item.id,
+        itemCode: params.item.sku,
+        itemName: params.item.name,
+        categoryName: params.item.categoryName || '',
+        unit: params.item.baseUnitCode,
+        enteredUnit: params.item.baseUnitCode,
+        enteredQtyScaled: qtyScaled,
+        qtyScaled,
+        conversionFactor: 1,
+        sourceLocationId: params.locationId,
+        sourceLocationName: params.locationName,
+        ...(params.recipientName ? { recipientName: params.recipientName.slice(0, 140) } : {}),
+        purpose: params.purpose.slice(0, 300),
+        ...(params.attachmentUrl ? { attachmentUrl: params.attachmentUrl.slice(0, 500) } : {}),
+        ...(params.notes ? { notes: params.notes.slice(0, 600) } : {}),
+        status: TxStatus.POSTED,
+        createdBy: params.user.uid,
+        createdByName: params.user.fullName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      const isDamageBucket = params.type === TxType.DAMAGE || params.type === TxType.UNUSABLE;
+      const isLost = params.type === TxType.LOST || params.type === TxType.WRITE_OFF;
+
+      tx.update(balRef, {
+        usableScaled: avail - qtyScaled,
+        damagedScaled: isDamageBucket ? num(cur!.damagedScaled) + qtyScaled : num(cur!.damagedScaled),
+        damagedBucketScaled: isDamageBucket ? num(cur!.damagedBucketScaled) + qtyScaled : num(cur!.damagedBucketScaled),
+        lostScaled: isLost ? num(cur!.lostScaled) + qtyScaled : num(cur!.lostScaled),
+        consumedScaled: params.type === TxType.CONSUMED ? num(cur!.consumedScaled) + qtyScaled : num(cur!.consumedScaled),
+        version: num(cur!.version) + 1,
+        updatedAt: serverTimestamp(),
+      });
+    });
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message.startsWith('INSUFFICIENT_STOCK:') || err.message.startsWith('DUPLICATE_TX:'))
+    ) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.WRITE, `transactions/${params.txId}`);
+  }
+
+  await logAudit({
+    user: params.user,
+    action: `STOCK_${params.type.toUpperCase()}`,
+    entityType: 'transaction',
+    entityId: params.txId,
+    summary: `ক্ষতি/ব্যবহার রেকর্ড (${params.type}): ${params.item.name} (${params.qty} ${params.item.baseUnitCode}) — কারণ: ${params.purpose}`,
+  });
+
+  return params.txId;
+}
+
+export async function approveVerificationAdjustment(params: {
+  user: UserProfile;
+  verification: StockVerification;
+  approve: boolean;
+}): Promise<void> {
+  const verRef = doc(db, 'verifications', params.verification.id);
+  if (!params.approve) {
+    await updateDoc(verRef, {
+      status: 'rejected',
+      approvedBy: params.user.uid,
+      approvedByName: params.user.fullName,
+      approvedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await logAudit({
+      user: params.user,
+      action: 'VERIFICATION_REJECTED',
+      entityType: 'verification',
+      entityId: params.verification.id,
+      summary: `ফিজিক্যাল ভেরিফিকেশন প্রত্যাখ্যান: ${params.verification.itemName}`,
+    });
+    return;
+  }
+
+  const adjTxId = makeSafeId('adj');
+  const balId = buildBalanceId(params.verification.itemId, params.verification.locationId);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const vSnap = await tx.get(verRef);
+      if (!vSnap.exists()) throw new Error('ভেরিফিকেশন রেকর্ড পাওয়া যায়নি।');
+      const liveV = vSnap.data() as StockVerification;
+      if (liveV.status !== 'pending') throw new Error('এই ভেরিফিকেশনটি আগেই প্রক্রিয়াকৃত হয়েছে।');
+
+      const balRef = doc(db, 'stockBalances', balId);
+      const balSnap = await tx.get(balRef);
+      const cur = balSnap.exists() ? (balSnap.data() as StockBalance) : null;
+      const curUsable = cur ? num(cur.usableScaled) : 0;
+      const diff = liveV.physicalQtyScaled - curUsable;
+
+      const { date, time } = getDhakaNow();
+      if (diff !== 0) {
+        tx.set(doc(db, 'transactions', adjTxId), {
+          txNumber: makeTxNumber('ADJ'),
+          type: TxType.ADJUSTMENT,
+          date,
+          time,
+          refTxId: liveV.id,
+          itemId: liveV.itemId,
+          itemCode: liveV.itemCode || '',
+          itemName: liveV.itemName,
+          unit: liveV.unit,
+          qtyScaled: diff,
+          destLocationId: liveV.locationId,
+          destLocationName: liveV.locationName,
+          purpose: liveV.reason || 'ফিজিক্যাল ভেরিফিকেশন সমন্বয়',
+          status: TxStatus.APPROVED,
+          createdBy: params.user.uid,
+          createdByName: params.user.fullName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (!balSnap.exists()) {
+        tx.set(balRef, {
+          itemId: liveV.itemId,
+          itemCode: liveV.itemCode || '',
+          itemName: liveV.itemName,
+          unit: liveV.unit,
+          locationId: liveV.locationId,
+          locationName: liveV.locationName,
+          adjustmentScaled: diff,
+          usableScaled: liveV.physicalQtyScaled,
+          damagedBucketScaled: 0,
+          outstandingReturnableScaled: 0,
+          version: 1,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.update(balRef, {
+          adjustmentScaled: num(cur!.adjustmentScaled) + diff,
+          usableScaled: liveV.physicalQtyScaled,
+          version: num(cur!.version) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      tx.update(verRef, {
+        status: 'approved',
+        approvedBy: params.user.uid,
+        approvedByName: params.user.fullName,
+        approvedAt: serverTimestamp(),
+        adjustmentTxId: diff !== 0 ? adjTxId : '',
+        updatedAt: serverTimestamp(),
+      });
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `verifications/${params.verification.id}`);
+  }
+
+  await logAudit({
+    user: params.user,
+    action: 'VERIFICATION_APPROVED',
+    entityType: 'verification',
+    entityId: params.verification.id,
+    summary: `ভেরিফিকেশন অনুমোদিত ও স্টক সমন্বয়: ${params.verification.itemName} (ফিজিক্যাল: ${unscaleQty(params.verification.physicalQtyScaled)} ${params.verification.unit})`,
+  });
+}
+
+export async function seedInitialStarterData(user: UserProfile): Promise<{ created: number }> {
+  const settingsRef = doc(db, 'appSettings', 'company');
+  const existing = await getDoc(settingsRef);
+  if (existing.exists() && existing.data()?.seededAt) {
+    return { created: 0 };
+  }
+
+  const batch = writeBatch(db);
+  let count = 0;
+
+  // 1. Default system measurement units
+  for (const u of DEFAULT_SYSTEM_UNITS) {
+    const unitRef = doc(db, 'units', u.code);
+    batch.set(
+      unitRef,
+      {
+        code: u.code,
+        name: u.name,
+        nameBn: u.nameBn,
+        symbol: u.symbol,
+        allowDecimals: u.allowDecimals,
+        isActive: true,
+        isSystem: true,
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    count++;
+  }
+
+  // 2. Starter locations / categories
+  const starters: Array<{ id: string; type: MasterType; name: string; nameBn: string; code: string }> = [
+    { id: 'wh_main', type: MasterType.WAREHOUSE, code: 'WH-01', name: 'Main Central Store', nameBn: 'প্রধান কেন্দ্রীয় গুদাম' },
+    { id: 'wh_ctg', type: MasterType.WAREHOUSE, code: 'WH-02', name: 'Chattogram Port Store', nameBn: 'চট্টগ্রাম বন্দর স্টোর' },
+    { id: 'cat_seal', type: MasterType.CATEGORY, code: 'CAT-SEAL', name: 'Sealing & Security', nameBn: 'সিলিং ও নিরাপত্তা সামগ্রী' },
+    { id: 'cat_marine', type: MasterType.CATEGORY, code: 'CAT-MAR', name: 'Marine Survey Gear', nameBn: 'মেরিন সার্ভে সরঞ্জাম' },
+    { id: 'cat_lube', type: MasterType.CATEGORY, code: 'CAT-LUB', name: 'Oil & Lubricants', nameBn: 'লুব্রিকেন্ট ও অয়েল' },
+    { id: 'cat_office', type: MasterType.CATEGORY, code: 'CAT-OFF', name: 'Stationery & Office', nameBn: 'স্টেশনারি ও অফিস সামগ্রী' },
+    { id: 'dept_survey', type: MasterType.DEPARTMENT, code: 'DEP-SRV', name: 'Survey Operations', nameBn: 'সার্ভে অপারেশন বিভাগ' },
+  ];
+
+  for (const s of starters) {
+    batch.set(
+      doc(db, 'masterData', s.id),
+      {
+        type: s.type,
+        code: s.code,
+        name: s.name,
+        nameBn: s.nameBn,
+        isActive: true,
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    count++;
+  }
+
+  // 3. Company settings
+  batch.set(
+    settingsRef,
+    {
+      companyName: 'SAN MARINE SURVEY & INSPECTION',
+      tagline: 'Smart Inventory. Secure Records. Complete Control.',
+      currency: 'BDT (৳)',
+      timezone: 'Asia/Dhaka',
+      defaultLanguage: 'bn',
+      appVersion: '2.0.0',
+      lowStockAlertEnabled: true,
+      seededAt: serverTimestamp(),
+      seededBy: user.uid,
+      updatedBy: user.uid,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  );
+
+  await batch.commit();
+
+  await logAudit({
+    user,
+    action: 'INITIAL_UNITS_INITIALIZED',
+    entityType: 'system',
+    summary: `প্রাথমিক পরিমাপ ইউনিট ও প্রধান গুদাম সেটআপ সম্পন্ন (${count} রেকর্ড)।`,
+  });
+
+  return { created: count };
+}
+
+export async function reversePostedTransaction(params: {
+  user: UserProfile;
+  txRecord: InventoryTransaction;
+  reason: string;
+}): Promise<string> {
+  const revId = makeSafeId('rev');
+  const t = params.txRecord;
+  const locId =
+    t.type === TxType.PURCHASE || t.type === TxType.OPENING || t.type === TxType.RETURN
+      ? t.destLocationId
+      : t.sourceLocationId;
+
+  if (!locId) throw new Error('লেনদেনের গুদাম লোকেশন পাওয়া যায়নি।');
+  const balId = buildBalanceId(t.itemId, locId);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const origRef = doc(db, 'transactions', t.id);
+      const balRef = doc(db, 'stockBalances', balId);
+
+      const origSnap = await tx.get(origRef);
+      if (!origSnap.exists()) throw new Error('মূল লেনদেনটি পাওয়া যায়নি।');
+      const live = origSnap.data() as InventoryTransaction;
+      if (live.status === TxStatus.REVERSED) throw new Error('এই লেনদেনটি আগেই রিভার্স করা হয়েছে।');
+
+      const balSnap = await tx.get(balRef);
+      const cur = balSnap.exists() ? (balSnap.data() as StockBalance) : null;
+      if (!cur) throw new Error('সংশ্লিষ্ট স্টক ব্যালেন্স পাওয়া যায়নি।');
+
+      let delta = 0;
+      if (t.type === TxType.PURCHASE || t.type === TxType.OPENING) {
+        delta = -t.qtyScaled;
+      } else if (t.type === TxType.ISSUE || t.type === TxType.DAMAGE || t.type === TxType.LOST || t.type === TxType.UNUSABLE || t.type === TxType.CONSUMED || t.type === TxType.WRITE_OFF) {
+        delta = t.qtyScaled;
+      } else if (t.type === TxType.RETURN) {
+        delta = t.condition === 'damaged' || t.condition === 'unusable' ? 0 : -t.qtyScaled;
+      } else {
+        throw new Error('ট্রান্সফার বা অ্যাডজাস্টমেন্ট সরাসরি রিভার্স করা যাবে না; নতুন বিপরীত এন্ট্রি করুন।');
+      }
+
+      const nextUsable = num(cur.usableScaled) + delta;
+      if (nextUsable < 0) {
+        throw new Error('INSUFFICIENT_STOCK: রিভার্স করলে স্টক নেগেটিভ হয়ে যাবে!');
+      }
+
+      const { date, time } = getDhakaNow();
+      tx.set(doc(db, 'transactions', revId), {
+        txNumber: makeTxNumber('REV'),
+        type: TxType.REVERSAL,
+        date,
+        time,
+        refTxId: t.id,
+        itemId: t.itemId,
+        itemCode: t.itemCode || '',
+        itemName: t.itemName,
+        unit: t.unit,
+        qtyScaled: delta,
+        destLocationId: locId,
+        destLocationName: t.destLocationName || t.sourceLocationName || '',
+        purpose: `রিভার্সাল (${t.txNumber}): ${params.reason}`.slice(0, 300),
+        status: TxStatus.POSTED,
+        createdBy: params.user.uid,
+        createdByName: params.user.fullName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.update(origRef, {
+        status: TxStatus.REVERSED,
+        reversedByTxId: revId,
+        notes: `${t.notes ? t.notes + ' | ' : ''}রিভার্সড: ${params.reason}`.slice(0, 600),
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.update(balRef, {
+        usableScaled: nextUsable,
+        version: num(cur.version) + 1,
+        updatedAt: serverTimestamp(),
+      });
+    });
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('INSUFFICIENT_STOCK:')) throw err;
+    handleFirestoreError(err, OperationType.WRITE, `transactions/${t.id}`);
+  }
+
+  await logAudit({
+    user: params.user,
+    action: 'TRANSACTION_REVERSED',
+    entityType: 'transaction',
+    entityId: t.id,
+    reason: params.reason,
+    summary: `লেনদেন রিভার্স করা হয়েছে: ${t.txNumber} (${t.itemName})`,
+  });
+
+  return revId;
+}
+
+export function isMasterRecordReferenced(
+  record: MasterRecord,
+  items: InventoryItem[],
+  transactions: InventoryTransaction[]
+): boolean {
+  if (record.type === MasterType.CATEGORY) {
+    return items.some((i) => i.categoryId === record.id || i.categoryName === record.name);
+  }
+  if (record.type === MasterType.WAREHOUSE || record.type === MasterType.OFFICE) {
+    return transactions.some(
+      (t) => t.sourceLocationId === record.id || t.destLocationId === record.id
+    );
+  }
+  if (record.type === MasterType.VESSEL) {
+    return transactions.some((t) => t.vesselId === record.id || t.vesselName === record.name);
+  }
+  if (record.type === MasterType.GHAT) {
+    return transactions.some((t) => t.ghatId === record.id || t.ghatName === record.name);
+  }
+  if (record.type === MasterType.SUPPLIER || record.type === MasterType.SHOP) {
+    return transactions.some((t) => t.supplierId === record.id || t.supplierName === record.name);
+  }
+  return false;
+}
+
+export function isUnitReferenced(unit: MeasurementUnit, items: InventoryItem[]): boolean {
+  return items.some(
+    (i) =>
+      i.baseUnitCode === unit.code ||
+      i.alternateUnits?.some((a) => a.unitCode === unit.code)
+  );
+}

@@ -1,0 +1,710 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 1: Default-deny global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Primitives & Identity Helpers (Zero custom claims; DB-backed RBAC)
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedSuperAdmin() {
+      return isEmailVerified() && request.auth.token.email == 'nhhridoysmsi@gmail.com';
+    }
+
+    function userDocPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function hasApprovedProfile() {
+      return isEmailVerified() && exists(userDocPath()) && get(userDocPath()).data.status == 'approved';
+    }
+
+    function isApprovedUser() {
+      return isBootstrappedSuperAdmin() || hasApprovedProfile();
+    }
+
+    function isSuperAdmin() {
+      return isBootstrappedSuperAdmin() || (hasApprovedProfile() && get(userDocPath()).data.role == 'super_admin');
+    }
+
+    function isAdmin() {
+      return isBootstrappedSuperAdmin() || (hasApprovedProfile() && get(userDocPath()).data.role in ['super_admin', 'admin']);
+    }
+
+    function isSupervisor() {
+      return isBootstrappedSuperAdmin() || (hasApprovedProfile() && get(userDocPath()).data.role in ['super_admin', 'admin', 'supervisor']);
+    }
+
+    function isStaffOrAbove() {
+      return isBootstrappedSuperAdmin() || (hasApprovedProfile() && get(userDocPath()).data.role in ['super_admin', 'admin', 'supervisor', 'staff']);
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, key) {
+      return !(key in data) || (data[key] is number);
+    }
+
+    function isOptionalBool(data, key) {
+      return !(key in data) || (data[key] is bool);
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (called on both create and update)
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(d) {
+      return d.keys().hasAll(['uid', 'fullName', 'email', 'role', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly([
+          'uid', 'fullName', 'employeeId', 'email', 'mobile', 'designation',
+          'requestedRole', 'role', 'status', 'photoUrl',
+          'approvedBy', 'approvedByName', 'approvedAt', 'approvalNotes',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(d.uid)
+        && d.fullName is string && d.fullName.size() >= 1 && d.fullName.size() <= 120
+        && d.email is string && d.email.size() >= 3 && d.email.size() <= 180
+        && d.role in ['super_admin', 'admin', 'supervisor', 'staff', 'viewer']
+        && d.status in ['pending', 'approved', 'rejected', 'suspended']
+        && isOptionalString(d, 'employeeId', 64)
+        && isOptionalString(d, 'mobile', 32)
+        && isOptionalString(d, 'designation', 100)
+        && (!( 'requestedRole' in d ) || d.requestedRole in ['super_admin', 'admin', 'supervisor', 'staff', 'viewer'])
+        && isOptionalString(d, 'photoUrl', 500)
+        && isOptionalString(d, 'approvedBy', 128)
+        && isOptionalString(d, 'approvedByName', 120)
+        && isOptionalString(d, 'approvalNotes', 400)
+        && (!( 'approvedAt' in d ) || d.approvedAt is timestamp || d.approvedAt == null)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidAppSettings(d) {
+      return d.keys().hasAll(['companyName', 'currency', 'timezone', 'defaultLanguage', 'updatedAt'])
+        && d.keys().hasOnly([
+          'companyName', 'tagline', 'currency', 'timezone', 'defaultLanguage',
+          'appVersion', 'address', 'phone', 'email', 'lowStockAlertEnabled',
+          'lastBackupAt', 'seededAt', 'seededBy', 'updatedBy', 'updatedAt'
+        ])
+        && d.companyName is string && d.companyName.size() >= 1 && d.companyName.size() <= 160
+        && d.currency is string && d.currency.size() <= 16
+        && d.timezone is string && d.timezone.size() <= 64
+        && d.defaultLanguage in ['bn', 'en']
+        && isOptionalString(d, 'tagline', 200)
+        && isOptionalString(d, 'appVersion', 32)
+        && isOptionalString(d, 'address', 240)
+        && isOptionalString(d, 'phone', 64)
+        && isOptionalString(d, 'email', 160)
+        && isOptionalBool(d, 'lowStockAlertEnabled')
+        && (!( 'lastBackupAt' in d ) || d.lastBackupAt is timestamp || d.lastBackupAt == null)
+        && (!( 'seededAt' in d ) || d.seededAt is timestamp || d.seededAt == null)
+        && isOptionalString(d, 'seededBy', 128)
+        && isOptionalString(d, 'updatedBy', 128)
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidUnit(d) {
+      return d.keys().hasAll(['code', 'name', 'symbol', 'allowDecimals', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['code', 'name', 'nameBn', 'symbol', 'allowDecimals', 'isActive', 'isSystem', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.code is string && d.code.size() >= 1 && d.code.size() <= 24 && d.code.matches('^[A-Z0-9_\\-]+$')
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 80
+        && d.symbol is string && d.symbol.size() >= 1 && d.symbol.size() <= 16
+        && d.allowDecimals is bool
+        && d.isActive is bool
+        && isOptionalBool(d, 'isSystem')
+        && isOptionalString(d, 'nameBn', 80)
+        && d.createdBy is string && d.createdBy.size() <= 128
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidMasterRecord(d) {
+      return d.keys().hasAll(['type', 'name', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['type', 'code', 'name', 'nameBn', 'contact', 'address', 'notes', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.type in ['category', 'vessel', 'ghat', 'warehouse', 'office', 'supplier', 'shop', 'employee', 'recipient', 'department']
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 140
+        && d.isActive is bool
+        && isOptionalString(d, 'code', 64)
+        && isOptionalString(d, 'nameBn', 140)
+        && isOptionalString(d, 'contact', 80)
+        && isOptionalString(d, 'address', 240)
+        && isOptionalString(d, 'notes', 400)
+        && d.createdBy is string && d.createdBy.size() <= 128
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidItem(d) {
+      return d.keys().hasAll(['sku', 'name', 'baseUnitCode', 'isReturnable', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly([
+          'sku', 'name', 'nameBn', 'categoryId', 'categoryName', 'baseUnitCode',
+          'alternateUnits', 'minStockScaled', 'reorderLevelScaled', 'isReturnable',
+          'barcode', 'photoUrl', 'description', 'isActive', 'hasTransactions',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && d.sku is string && d.sku.size() >= 1 && d.sku.size() <= 64
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 160
+        && d.baseUnitCode is string && d.baseUnitCode.size() >= 1 && d.baseUnitCode.size() <= 24
+        && d.isReturnable is bool
+        && d.isActive is bool
+        && isOptionalString(d, 'nameBn', 160)
+        && isOptionalString(d, 'categoryId', 128)
+        && isOptionalString(d, 'categoryName', 140)
+        && (!( 'alternateUnits' in d ) || (d.alternateUnits is list && d.alternateUnits.size() <= 8 && (d.alternateUnits.size() == 0 || d.alternateUnits[0] is map)))
+        && isOptionalNumber(d, 'minStockScaled')
+        && isOptionalNumber(d, 'reorderLevelScaled')
+        && isOptionalString(d, 'barcode', 100)
+        && isOptionalString(d, 'photoUrl', 500)
+        && isOptionalString(d, 'description', 500)
+        && isOptionalBool(d, 'hasTransactions')
+        && d.createdBy is string && d.createdBy.size() <= 128
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidStockBalance(d) {
+      return d.keys().hasAll([
+          'itemId', 'itemName', 'unit', 'locationId', 'locationName',
+          'usableScaled', 'damagedBucketScaled', 'outstandingReturnableScaled',
+          'version', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'itemId', 'itemCode', 'itemName', 'unit', 'locationId', 'locationName',
+          'openingScaled', 'purchasedScaled', 'issuedScaled',
+          'returnedGoodScaled', 'returnedDamagedScaled',
+          'transferInScaled', 'transferOutScaled',
+          'damagedScaled', 'lostScaled', 'consumedScaled', 'adjustmentScaled',
+          'usableScaled', 'damagedBucketScaled', 'outstandingReturnableScaled',
+          'version', 'updatedAt'
+        ])
+        && isValidId(d.itemId)
+        && isValidId(d.locationId)
+        && d.itemName is string && d.itemName.size() <= 160
+        && d.locationName is string && d.locationName.size() <= 140
+        && d.unit is string && d.unit.size() >= 1 && d.unit.size() <= 24
+        && d.usableScaled is number && d.usableScaled >= 0
+        && d.damagedBucketScaled is number && d.damagedBucketScaled >= 0
+        && d.outstandingReturnableScaled is number && d.outstandingReturnableScaled >= 0
+        && d.version is number && d.version >= 1
+        && isOptionalString(d, 'itemCode', 64)
+        && isOptionalNumber(d, 'openingScaled')
+        && isOptionalNumber(d, 'purchasedScaled')
+        && isOptionalNumber(d, 'issuedScaled')
+        && isOptionalNumber(d, 'returnedGoodScaled')
+        && isOptionalNumber(d, 'returnedDamagedScaled')
+        && isOptionalNumber(d, 'transferInScaled')
+        && isOptionalNumber(d, 'transferOutScaled')
+        && isOptionalNumber(d, 'damagedScaled')
+        && isOptionalNumber(d, 'lostScaled')
+        && isOptionalNumber(d, 'consumedScaled')
+        && isOptionalNumber(d, 'adjustmentScaled')
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(d) {
+      return d.keys().hasAll([
+          'txNumber', 'type', 'date', 'itemId', 'itemName', 'unit',
+          'qtyScaled', 'status', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'txNumber', 'type', 'date', 'time', 'invoiceNo', 'challanNo', 'refTxId',
+          'itemId', 'itemCode', 'itemName', 'categoryName', 'unit',
+          'enteredUnit', 'enteredQtyScaled', 'qtyScaled', 'conversionFactor',
+          'unitPriceScaled', 'totalAmountScaled',
+          'sourceLocationId', 'sourceLocationName', 'destLocationId', 'destLocationName',
+          'supplierId', 'supplierName', 'recipientName', 'vesselId', 'vesselName',
+          'ghatId', 'ghatName', 'departmentName', 'purpose', 'expectedReturnDate',
+          'paymentStatus', 'paymentMethod', 'condition', 'attachmentUrl',
+          'notes', 'receiverAck', 'status', 'isReturnable', 'returnedQtyScaled',
+          'reversedByTxId', 'legacyRef', 'createdBy', 'createdByName',
+          'createdAt', 'updatedAt'
+        ])
+        && d.txNumber is string && d.txNumber.size() >= 1 && d.txNumber.size() <= 64
+        && d.type in ['opening', 'purchase', 'issue', 'return', 'transfer', 'damage', 'lost', 'unusable', 'consumed', 'write_off', 'adjustment', 'reversal']
+        && d.date is string && d.date.size() >= 4 && d.date.size() <= 20
+        && isValidId(d.itemId)
+        && d.itemName is string && d.itemName.size() <= 160
+        && d.unit is string && d.unit.size() >= 1 && d.unit.size() <= 24
+        && d.qtyScaled is number
+        && d.status in ['posted', 'pending_approval', 'approved', 'rejected', 'reversed']
+        && d.createdBy is string && d.createdBy.size() <= 128
+        && isOptionalString(d, 'time', 20)
+        && isOptionalString(d, 'invoiceNo', 80)
+        && isOptionalString(d, 'challanNo', 80)
+        && isOptionalString(d, 'refTxId', 128)
+        && isOptionalString(d, 'itemCode', 64)
+        && isOptionalString(d, 'categoryName', 140)
+        && isOptionalString(d, 'enteredUnit', 24)
+        && isOptionalNumber(d, 'enteredQtyScaled')
+        && isOptionalNumber(d, 'conversionFactor')
+        && isOptionalNumber(d, 'unitPriceScaled')
+        && isOptionalNumber(d, 'totalAmountScaled')
+        && isOptionalString(d, 'sourceLocationId', 128)
+        && isOptionalString(d, 'sourceLocationName', 140)
+        && isOptionalString(d, 'destLocationId', 128)
+        && isOptionalString(d, 'destLocationName', 140)
+        && isOptionalString(d, 'supplierId', 128)
+        && isOptionalString(d, 'supplierName', 140)
+        && isOptionalString(d, 'recipientName', 140)
+        && isOptionalString(d, 'vesselId', 128)
+        && isOptionalString(d, 'vesselName', 140)
+        && isOptionalString(d, 'ghatId', 128)
+        && isOptionalString(d, 'ghatName', 140)
+        && isOptionalString(d, 'departmentName', 140)
+        && isOptionalString(d, 'purpose', 300)
+        && isOptionalString(d, 'expectedReturnDate', 24)
+        && isOptionalString(d, 'paymentStatus', 32)
+        && isOptionalString(d, 'paymentMethod', 40)
+        && isOptionalString(d, 'condition', 32)
+        && isOptionalString(d, 'attachmentUrl', 500)
+        && isOptionalString(d, 'notes', 600)
+        && isOptionalString(d, 'receiverAck', 160)
+        && isOptionalBool(d, 'isReturnable')
+        && isOptionalNumber(d, 'returnedQtyScaled')
+        && isOptionalString(d, 'reversedByTxId', 128)
+        && isOptionalString(d, 'legacyRef', 128)
+        && isOptionalString(d, 'createdByName', 120)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidVerification(d) {
+      return d.keys().hasAll([
+          'date', 'itemId', 'itemName', 'locationId', 'locationName',
+          'systemQtyScaled', 'physicalQtyScaled', 'diffQtyScaled', 'unit',
+          'status', 'verifiedBy', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'date', 'itemId', 'itemCode', 'itemName', 'locationId', 'locationName',
+          'systemQtyScaled', 'physicalQtyScaled', 'diffQtyScaled', 'unit',
+          'reason', 'verifiedBy', 'verifiedByName', 'status',
+          'approvedBy', 'approvedByName', 'approvedAt', 'adjustmentTxId',
+          'createdAt', 'updatedAt'
+        ])
+        && d.date is string && d.date.size() <= 20
+        && isValidId(d.itemId)
+        && isValidId(d.locationId)
+        && d.itemName is string && d.itemName.size() <= 160
+        && d.locationName is string && d.locationName.size() <= 140
+        && d.systemQtyScaled is number
+        && d.physicalQtyScaled is number && d.physicalQtyScaled >= 0
+        && d.diffQtyScaled is number
+        && d.unit is string && d.unit.size() <= 24
+        && d.status in ['pending', 'approved', 'rejected']
+        && d.verifiedBy is string && d.verifiedBy.size() <= 128
+        && isOptionalString(d, 'itemCode', 64)
+        && isOptionalString(d, 'reason', 500)
+        && isOptionalString(d, 'verifiedByName', 120)
+        && isOptionalString(d, 'approvedBy', 128)
+        && isOptionalString(d, 'approvedByName', 120)
+        && (!( 'approvedAt' in d ) || d.approvedAt is timestamp || d.approvedAt == null)
+        && isOptionalString(d, 'adjustmentTxId', 128)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidCorrectionRequest(d) {
+      return d.keys().hasAll(['txId', 'txNumber', 'reason', 'status', 'requestedBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly([
+          'txId', 'txNumber', 'reason', 'status', 'requestedBy', 'requestedByName',
+          'reviewedBy', 'reviewedByName', 'reviewedAt', 'reviewNotes',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(d.txId)
+        && d.txNumber is string && d.txNumber.size() <= 64
+        && d.reason is string && d.reason.size() >= 1 && d.reason.size() <= 600
+        && d.status in ['pending', 'approved', 'rejected']
+        && d.requestedBy is string && d.requestedBy.size() <= 128
+        && isOptionalString(d, 'requestedByName', 120)
+        && isOptionalString(d, 'reviewedBy', 128)
+        && isOptionalString(d, 'reviewedByName', 120)
+        && (!( 'reviewedAt' in d ) || d.reviewedAt is timestamp || d.reviewedAt == null)
+        && isOptionalString(d, 'reviewNotes', 500)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidNotification(d) {
+      return d.keys().hasAll(['type', 'title', 'message', 'severity', 'isRead', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly([
+          'type', 'title', 'titleEn', 'message', 'messageEn', 'severity',
+          'targetRole', 'targetUserId', 'entityType', 'entityId',
+          'isRead', 'readBy', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && d.type is string && d.type.size() <= 48
+        && d.title is string && d.title.size() >= 1 && d.title.size() <= 160
+        && d.message is string && d.message.size() >= 1 && d.message.size() <= 500
+        && d.severity in ['info', 'warning', 'critical', 'success']
+        && d.isRead is bool
+        && isOptionalString(d, 'titleEn', 160)
+        && isOptionalString(d, 'messageEn', 500)
+        && isOptionalString(d, 'targetRole', 32)
+        && isOptionalString(d, 'targetUserId', 128)
+        && isOptionalString(d, 'entityType', 64)
+        && isOptionalString(d, 'entityId', 128)
+        && isOptionalString(d, 'createdBy', 128)
+        && (!( 'readBy' in d ) || (d.readBy is list && d.readBy.size() <= 100 && (d.readBy.size() == 0 || d.readBy[0] is string)))
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(d) {
+      return d.keys().hasAll(['userId', 'userName', 'userRole', 'action', 'entityType', 'summary', 'createdAt'])
+        && d.keys().hasOnly([
+          'userId', 'userName', 'userRole', 'action', 'entityType', 'entityId',
+          'summary', 'prevValue', 'newValue', 'reason', 'createdAt'
+        ])
+        && isValidId(d.userId)
+        && d.userName is string && d.userName.size() <= 120
+        && d.userRole is string && d.userRole.size() <= 32
+        && d.action is string && d.action.size() >= 1 && d.action.size() <= 80
+        && d.entityType is string && d.entityType.size() <= 64
+        && d.summary is string && d.summary.size() <= 500
+        && isOptionalString(d, 'entityId', 128)
+        && isOptionalString(d, 'prevValue', 1000)
+        && isOptionalString(d, 'newValue', 1000)
+        && isOptionalString(d, 'reason', 400)
+        && d.createdAt is timestamp;
+    }
+
+    function isValidBackupLog(d) {
+      return d.keys().hasAll(['type', 'schemaVersion', 'recordCount', 'status', 'createdBy', 'createdAt'])
+        && d.keys().hasOnly(['type', 'schemaVersion', 'recordCount', 'status', 'notes', 'createdBy', 'createdByName', 'createdAt'])
+        && d.type in ['manual_json', 'xlsx_export', 'restore', 'legacy_import', 'pre_restore']
+        && d.schemaVersion is string && d.schemaVersion.size() <= 32
+        && d.recordCount is number && d.recordCount >= 0
+        && d.status in ['success', 'failed']
+        && isValidId(d.createdBy)
+        && isOptionalString(d, 'notes', 500)
+        && isOptionalString(d, 'createdByName', 120)
+        && d.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // /users/{userId} — Strict PII Isolation & Anti-Privilege-Escalation
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+
+      allow create: if isEmailVerified()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isBootstrappedSuperAdmin() && incoming().role == 'super_admin' && incoming().status == 'approved')
+          || (incoming().role == 'viewer' && incoming().status == 'pending')
+        );
+
+      allow update: if isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Super Admin can manage roles, statuses, and approval history
+          isSuperAdmin()
+          // Admin can approve/reject/suspend non-super-admin users & assign non-admin roles
+          || (
+            isAdmin()
+            && existing().role != 'super_admin'
+            && incoming().role in ['supervisor', 'staff', 'viewer']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'role', 'approvedBy', 'approvedByName', 'approvedAt', 'approvalNotes', 'updatedAt'
+            ])
+          )
+          // Owner can only update their non-privileged profile details
+          || (
+            isEmailVerified()
+            && request.auth.uid == userId
+            && incoming().role == existing().role
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'employeeId', 'mobile', 'designation', 'photoUrl', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /appSettings/{settingId}
+    // -------------------------------------------------------------------------
+    match /appSettings/{settingId} {
+      allow get: if isValidId(settingId) && isApprovedUser();
+      allow list: if isApprovedUser();
+      allow create, update: if isValidId(settingId)
+        && isValidAppSettings(incoming())
+        && incoming().updatedAt == request.time
+        && isSuperAdmin();
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /units/{unitId}
+    // -------------------------------------------------------------------------
+    match /units/{unitId} {
+      allow get: if isValidId(unitId) && isApprovedUser();
+      allow list: if isApprovedUser();
+      allow create: if isValidId(unitId)
+        && isValidUnit(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isValidId(unitId)
+        && isValidUnit(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /masterData/{recordId}
+    // -------------------------------------------------------------------------
+    match /masterData/{recordId} {
+      allow get: if isValidId(recordId) && isApprovedUser();
+      allow list: if isApprovedUser();
+      allow create: if isValidId(recordId)
+        && isValidMasterRecord(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isValidId(recordId)
+        && isValidMasterRecord(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /items/{itemId}
+    // -------------------------------------------------------------------------
+    match /items/{itemId} {
+      allow get: if isValidId(itemId) && isApprovedUser();
+      allow list: if isApprovedUser();
+      allow create: if isValidId(itemId)
+        && isValidItem(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isValidId(itemId)
+        && isValidItem(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          // Staff/Supervisor may only flip hasTransactions to true when posting an atomic transaction
+          || (
+            isStaffOrAbove()
+            && incoming().hasTransactions == true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['hasTransactions', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /stockBalances/{balanceId} — Authoritative Scaled Balance
+    // -------------------------------------------------------------------------
+    match /stockBalances/{balanceId} {
+      allow get: if isValidId(balanceId) && isApprovedUser();
+      allow list: if isApprovedUser();
+      allow create: if isValidId(balanceId)
+        && isValidStockBalance(incoming())
+        && incoming().version == 1
+        && incoming().updatedAt == request.time
+        && isStaffOrAbove();
+      allow update: if isValidId(balanceId)
+        && isValidStockBalance(incoming())
+        && incoming().itemId == existing().itemId
+        && incoming().locationId == existing().locationId
+        && incoming().unit == existing().unit
+        && incoming().version == existing().version + 1
+        && incoming().updatedAt == request.time
+        && isStaffOrAbove();
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /transactions/{txId} — Authoritative Inventory Ledger
+    // -------------------------------------------------------------------------
+    match /transactions/{txId} {
+      allow get: if isValidId(txId) && isApprovedUser();
+      allow list: if isApprovedUser();
+      allow create: if isValidId(txId)
+        && isValidTransaction(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isStaffOrAbove()
+            && incoming().type in ['purchase', 'issue', 'return', 'transfer', 'damage', 'lost', 'unusable', 'consumed']
+            && incoming().status in ['posted', 'pending_approval']
+          )
+        );
+      allow update: if isValidId(txId)
+        && isValidTransaction(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().type == existing().type
+        && incoming().itemId == existing().itemId
+        && incoming().unit == existing().unit
+        && incoming().updatedAt == request.time
+        && (
+          // Admin / Super Admin can approve pending entries or mark reversed
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reversedByTxId', 'notes', 'updatedAt'])
+          )
+          // Staff/Supervisor processing a linked material return increments returnedQtyScaled
+          || (
+            isStaffOrAbove()
+            && existing().type == 'issue'
+            && incoming().returnedQtyScaled is number
+            && incoming().returnedQtyScaled >= (('returnedQtyScaled' in existing()) ? existing().returnedQtyScaled : 0)
+            && incoming().returnedQtyScaled <= existing().qtyScaled
+            && incoming().diff(existing()).affectedKeys().hasOnly(['returnedQtyScaled', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /verifications/{verId}
+    // -------------------------------------------------------------------------
+    match /verifications/{verId} {
+      allow get: if isValidId(verId) && isApprovedUser();
+      allow list: if isApprovedUser();
+      allow create: if isValidId(verId)
+        && isValidVerification(incoming())
+        && incoming().verifiedBy == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isStaffOrAbove();
+      allow update: if isValidId(verId)
+        && isValidVerification(incoming())
+        && incoming().verifiedBy == existing().verifiedBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status == 'pending'
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'approvedBy', 'approvedByName', 'approvedAt', 'adjustmentTxId', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /correctionRequests/{reqId}
+    // -------------------------------------------------------------------------
+    match /correctionRequests/{reqId} {
+      allow get: if isValidId(reqId) && isApprovedUser();
+      allow list: if isApprovedUser();
+      allow create: if isValidId(reqId)
+        && isValidCorrectionRequest(incoming())
+        && incoming().requestedBy == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isStaffOrAbove();
+      allow update: if isValidId(reqId)
+        && isValidCorrectionRequest(incoming())
+        && incoming().requestedBy == existing().requestedBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status == 'pending'
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'reviewedBy', 'reviewedByName', 'reviewedAt', 'reviewNotes', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /notifications/{notifId}
+    // -------------------------------------------------------------------------
+    match /notifications/{notifId} {
+      allow get: if isValidId(notifId) && isApprovedUser();
+      allow list: if isApprovedUser();
+      allow create: if isValidId(notifId)
+        && isValidNotification(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isStaffOrAbove();
+      allow update: if isValidId(notifId)
+        && isValidNotification(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isApprovedUser()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'readBy', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /auditLogs/{logId} — Strictly Immutable Append-Only
+    // -------------------------------------------------------------------------
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isSupervisor();
+      allow list: if isSupervisor();
+      allow create: if isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && isEmailVerified();
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /backupLogs/{backupId}
+    // -------------------------------------------------------------------------
+    match /backupLogs/{backupId} {
+      allow get: if isValidId(backupId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(backupId)
+        && isValidBackupLog(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && isAdmin();
+      allow update, delete: if false;
+    }
+  }
+}

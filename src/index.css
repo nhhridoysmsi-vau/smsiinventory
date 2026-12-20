@@ -1,0 +1,251 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Anek Bangla", "Bricolage Grotesque", system-ui, -apple-system, sans-serif;
+  --font-display: "Bricolage Grotesque", "Anek Bangla", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-smsi-emerald: #064E3B;
+  --color-smsi-emerald-hover: #043B2D;
+  --color-smsi-navy: #0B1729;
+  --color-smsi-navy-soft: #11223C;
+  --color-smsi-gold: #D4AF37;
+  --color-smsi-ocean: #0F766E;
+  --color-smsi-canvas: #F5F7FA;
+}
+
+:root {
+  --app-bg: #F3F6F9;
+  --surface-bg: #FFFFFF;
+  --surface-muted: #F1F5F9;
+  --surface-hover: #F8FAFC;
+  --sidebar-bg: #081220;
+  --sidebar-surface: #0F1D32;
+  --sidebar-text: #CBD5E1;
+  --border-subtle: #E2E8F0;
+  --border-strong: #CBD5E1;
+  --text-primary: #0F172A;
+  --text-secondary: #475569;
+  --accent-primary: #064E3B;
+  --accent-ocean: #0F766E;
+  --accent-gold: #D4AF37;
+  --shadow-card: 0 1px 2px rgba(11, 23, 41, 0.04), 0 4px 16px -8px rgba(11, 23, 41, 0.06);
+  --shadow-elevated: 0 12px 36px -12px rgba(11, 23, 41, 0.16);
+}
+
+.dark {
+  --app-bg: #060E1A;
+  --surface-bg: #0D1A2D;
+  --surface-muted: #13233A;
+  --surface-hover: #112136;
+  --sidebar-bg: #050B14;
+  --sidebar-surface: #0B1626;
+  --sidebar-text: #CBD5E1;
+  --border-subtle: #1C2F4A;
+  --border-strong: #2A4264;
+  --text-primary: #F1F5F9;
+  --text-secondary: #94A3B8;
+  --accent-primary: #0F766E;
+  --accent-ocean: #14B8A6;
+  --accent-gold: #D4AF37;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.25), 0 8px 24px -12px rgba(0, 0, 0, 0.35);
+  --shadow-elevated: 0 16px 40px -12px rgba(0, 0, 0, 0.55);
+}
+
+.theme-maritime {
+  --app-bg: #ECF3F2;
+  --surface-bg: #FFFFFF;
+  --surface-muted: #E1EDEB;
+  --surface-hover: #F3F8F7;
+  --sidebar-bg: #061E23;
+  --sidebar-surface: #0C2E35;
+  --sidebar-text: #D1E7E4;
+  --border-subtle: #C9DCDA;
+  --border-strong: #A6C3BF;
+  --accent-primary: #064E3B;
+  --accent-ocean: #0F766E;
+  --accent-gold: #D4AF37;
+}
+
+.dark.theme-maritime {
+  --app-bg: #031115;
+  --surface-bg: #081F25;
+  --surface-muted: #0E2E36;
+  --surface-hover: #0B272E;
+  --sidebar-bg: #020C0F;
+  --sidebar-surface: #071B20;
+  --border-subtle: #153B44;
+  --border-strong: #20525E;
+}
+
+body {
+  font-family: "Anek Bangla", "Bricolage Grotesque", system-ui, sans-serif;
+  background-color: var(--app-bg);
+  background-image:
+    radial-gradient(ellipse 80% 45% at 85% -10%, rgba(15, 118, 110, 0.08), transparent 60%),
+    radial-gradient(ellipse 65% 40% at 0% 10%, rgba(212, 175, 55, 0.05), transparent 55%);
+  background-attachment: fixed;
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.dark body {
+  background-image:
+    radial-gradient(ellipse 75% 45% at 85% -10%, rgba(20, 184, 166, 0.09), transparent 60%),
+    radial-gradient(ellipse 60% 40% at 0% 0%, rgba(212, 175, 55, 0.05), transparent 55%);
+  letter-spacing: 0.008em;
+}
+
+h1, h2, h3, h4 {
+  font-family: "Bricolage Grotesque", "Anek Bangla", system-ui, sans-serif;
+  letter-spacing: -0.015em;
+}
+
+::selection {
+  background-color: rgba(212, 175, 55, 0.28);
+  color: inherit;
+}
+
+.erp-card {
+  background-color: var(--surface-bg);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-card);
+  transition: border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.dark .erp-card {
+  box-shadow: var(--shadow-card), inset 0 1px 0 rgba(255, 255, 255, 0.035);
+}
+
+button.erp-card:hover {
+  transform: translateY(-1px);
+  border-color: color-mix(in srgb, var(--accent-ocean) 45%, var(--border-subtle));
+}
+
+.erp-modal {
+  background-color: var(--surface-bg);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-elevated);
+}
+
+.erp-input {
+  border: 1px solid var(--border-subtle);
+  background-color: var(--surface-bg);
+  color: var(--text-primary);
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.erp-input:focus {
+  outline: none;
+  border-color: var(--accent-ocean);
+  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.14);
+}
+
+.dark .erp-input:focus {
+  border-color: var(--accent-gold);
+  box-shadow: 0 0 0 3px rgba(212, 175, 55, 0.16);
+}
+
+@keyframes erpFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-erp-in {
+  animation: erpFadeIn 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Custom sleek scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.35);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.55);
+}
+
+/* Print Stylesheet for A4 Challan & Official Reports */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
+  }
+
+  body {
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .print-container {
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    border: none !important;
+    background: #FFFFFF !important;
+    color: #000000 !important;
+  }
+
+  table {
+    border-collapse: collapse !important;
+    width: 100% !important;
+  }
+
+  th,
+  td {
+    border: 1px solid #cbd5e1 !important;
+    padding: 6px 8px !important;
+    font-size: 11px !important;
+    color: #000000 !important;
+  }
+}
+
+.print-only {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

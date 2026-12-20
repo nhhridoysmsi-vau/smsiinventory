@@ -1,0 +1,6 @@
+{
+  "name": "SMSI INVENTORY PRO",
+  "description": "SAN MARINE SURVEY & INSPECTION-এর পূর্ণাঙ্গ ক্লাউড ইনভেন্টরি ও স্টক ম্যানেজমেন্ট ERP (Smart Inventory. Secure Records. Complete Control.)",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
