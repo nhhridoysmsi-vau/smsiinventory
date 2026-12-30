@@ -15,6 +15,8 @@ import {
   AppSettings,
   AuditLogEntry,
   BackupLogEntry,
+  CompanyFilter,
+  CompanyId,
   CorrectionRequest,
   InventoryItem,
   InventoryTransaction,
@@ -43,6 +45,7 @@ interface StickyPreferences {
   lastLocationId: string;
   lastUnitCode: string;
   lastSupplierName: string;
+  lastCompanyId?: CompanyId;
 }
 
 interface ERPContextValue {
@@ -55,6 +58,10 @@ interface ERPContextValue {
   setLang: (l: AppLanguage) => void;
   theme: ThemeMode;
   setTheme: (t: ThemeMode) => void;
+
+  activeCompany: CompanyFilter;
+  setActiveCompany: (c: CompanyFilter) => void;
+  entryDefaultCompany: CompanyId;
 
   dataLoading: boolean;
   settings: AppSettings | null;
@@ -89,6 +96,7 @@ const ERPContext = createContext<ERPContextValue | null>(null);
 const PREF_LANG_KEY = 'smsi_erp_lang';
 const PREF_THEME_KEY = 'smsi_erp_theme';
 const PREF_STICKY_KEY = 'smsi_erp_sticky';
+const PREF_COMPANY_KEY = 'smsi_erp_company';
 
 export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { authReady, firebaseUser, profile } = useAuth();
@@ -106,6 +114,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return 'light';
   });
 
+  const [activeCompany, setActiveCompanyState] = useState<CompanyFilter>(() => {
+    const saved = localStorage.getItem(PREF_COMPANY_KEY);
+    if (saved === 'smsi' || saved === 'seaquant' || saved === 'all') return saved;
+    return 'all';
+  });
+
   const [stickyPrefs, setStickyPrefs] = useState<StickyPreferences>(() => {
     try {
       const raw = localStorage.getItem(PREF_STICKY_KEY);
@@ -113,7 +127,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {
       // ignore
     }
-    return { lastLocationId: 'wh_main', lastUnitCode: 'PCS', lastSupplierName: '' };
+    return {
+      lastLocationId: 'wh_main',
+      lastUnitCode: 'PCS',
+      lastSupplierName: '',
+      lastCompanyId: 'smsi',
+    };
   });
 
   const [dataLoading, setDataLoading] = useState(false);
@@ -162,6 +181,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const setTheme = useCallback((t: ThemeMode) => {
     setThemeState(t);
   }, []);
+
+  const setActiveCompany = useCallback((c: CompanyFilter) => {
+    setActiveCompanyState(c);
+    localStorage.setItem(PREF_COMPANY_KEY, c);
+  }, []);
+
+  const entryDefaultCompany: CompanyId =
+    activeCompany === 'all' ? (stickyPrefs.lastCompanyId === 'seaquant' ? 'seaquant' : 'smsi') : activeCompany;
 
   const setActiveRoute = useCallback((r: NavRoute) => {
     setActiveRouteState(r);
@@ -432,6 +459,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setLang,
         theme,
         setTheme,
+        activeCompany,
+        setActiveCompany,
+        entryDefaultCompany,
         dataLoading,
         settings,
         units,

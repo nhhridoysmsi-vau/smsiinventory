@@ -1,8 +1,8 @@
 import React from 'react';
 import { Printer, X } from 'lucide-react';
 import { InventoryTransaction } from '../types/erp';
-import { COMPANY_INFO, tr } from '../i18n/translations';
-import { formatQty, getDhakaNow } from '../utils/units';
+import { tr } from '../i18n/translations';
+import { formatQty, getCompanyMeta, getDhakaNow } from '../utils/units';
 import { useERP } from '../context/ERPContext';
 
 interface Props {
@@ -15,6 +15,7 @@ export const PrintChallanModal: React.FC<Props> = ({ challanNo, transactions, on
   const { lang } = useERP();
   const first = transactions[0];
   if (!first) return null;
+  const company = getCompanyMeta(first.companyId);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 overflow-auto">
@@ -44,17 +45,28 @@ export const PrintChallanModal: React.FC<Props> = ({ challanNo, transactions, on
 
         <div className="p-8 space-y-6">
           {/* Official Header */}
-          <div className="border-b-2 border-[#064E3B] pb-4 flex flex-wrap items-start justify-between gap-4">
+          <div
+            className={`border-b-2 pb-4 flex flex-wrap items-start justify-between gap-4 ${
+              company.id === 'seaquant' ? 'border-[#0C4A6E]' : 'border-[#064E3B]'
+            }`}
+          >
             <div>
-              <h1 className="text-2xl font-bold text-[#0B1729] tracking-tight">
-                {COMPANY_INFO.companyName}
+              <h1 className="text-2xl font-bold text-[#0B1729] tracking-tight uppercase">
+                {company.name}
               </h1>
-              <p className="text-xs text-slate-600 mt-0.5">{COMPANY_INFO.tagline}</p>
-              <p className="mt-2 inline-block text-sm font-bold text-[#064E3B]">
+              <p className="text-xs text-slate-600 mt-0.5">
+                {company.code} · {lang === 'bn' ? company.taglineBn : company.taglineEn}
+              </p>
+              <p
+                className={`mt-2 inline-block text-sm font-bold ${
+                  company.id === 'seaquant' ? 'text-[#0C4A6E]' : 'text-[#064E3B]'
+                }`}
+              >
                 {tr(lang, 'মালামাল ইস্যু চালান / MATERIAL ISSUE CHALLAN', 'MATERIAL ISSUE CHALLAN')}
               </p>
             </div>
             <div className="text-right text-xs space-y-1 font-mono tabular-nums">
+              <div><strong>Company:</strong> {company.shortName} ({company.code})</div>
               <div><strong>Challan No:</strong> {challanNo}</div>
               <div><strong>Date:</strong> {first.date} {first.time || ''}</div>
               <div><strong>Store:</strong> {first.sourceLocationName || '—'}</div>

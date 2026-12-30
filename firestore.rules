@@ -193,6 +193,7 @@ service cloud.firestore {
           'version', 'updatedAt'
         ])
         && d.keys().hasOnly([
+          'companyId', 'companyName',
           'itemId', 'itemCode', 'itemName', 'unit', 'locationId', 'locationName',
           'openingScaled', 'purchasedScaled', 'issuedScaled',
           'returnedGoodScaled', 'returnedDamagedScaled',
@@ -203,6 +204,8 @@ service cloud.firestore {
         ])
         && isValidId(d.itemId)
         && isValidId(d.locationId)
+        && (!('companyId' in d) || d.companyId in ['smsi', 'seaquant'])
+        && isOptionalString(d, 'companyName', 160)
         && d.itemName is string && d.itemName.size() <= 160
         && d.locationName is string && d.locationName.size() <= 140
         && d.unit is string && d.unit.size() >= 1 && d.unit.size() <= 24
@@ -231,7 +234,7 @@ service cloud.firestore {
           'qtyScaled', 'status', 'createdBy', 'createdAt', 'updatedAt'
         ])
         && d.keys().hasOnly([
-          'txNumber', 'type', 'date', 'time', 'invoiceNo', 'challanNo', 'refTxId',
+          'txNumber', 'companyId', 'companyName', 'type', 'date', 'time', 'invoiceNo', 'challanNo', 'refTxId',
           'itemId', 'itemCode', 'itemName', 'categoryName', 'unit',
           'enteredUnit', 'enteredQtyScaled', 'qtyScaled', 'conversionFactor',
           'unitPriceScaled', 'totalAmountScaled',
@@ -244,6 +247,8 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ])
         && d.txNumber is string && d.txNumber.size() >= 1 && d.txNumber.size() <= 64
+        && (!('companyId' in d) || d.companyId in ['smsi', 'seaquant'])
+        && isOptionalString(d, 'companyName', 160)
         && d.type in ['opening', 'purchase', 'issue', 'return', 'transfer', 'damage', 'lost', 'unusable', 'consumed', 'write_off', 'adjustment', 'reversal']
         && d.date is string && d.date.size() >= 4 && d.date.size() <= 20
         && isValidId(d.itemId)
@@ -299,12 +304,15 @@ service cloud.firestore {
           'status', 'verifiedBy', 'createdAt', 'updatedAt'
         ])
         && d.keys().hasOnly([
+          'companyId', 'companyName',
           'date', 'itemId', 'itemCode', 'itemName', 'locationId', 'locationName',
           'systemQtyScaled', 'physicalQtyScaled', 'diffQtyScaled', 'unit',
           'reason', 'verifiedBy', 'verifiedByName', 'status',
           'approvedBy', 'approvedByName', 'approvedAt', 'adjustmentTxId',
           'createdAt', 'updatedAt'
         ])
+        && (!('companyId' in d) || d.companyId in ['smsi', 'seaquant'])
+        && isOptionalString(d, 'companyName', 160)
         && d.date is string && d.date.size() <= 20
         && isValidId(d.itemId)
         && isValidId(d.locationId)
@@ -555,6 +563,7 @@ service cloud.firestore {
         && incoming().itemId == existing().itemId
         && incoming().locationId == existing().locationId
         && incoming().unit == existing().unit
+        && (!('companyId' in existing()) || !('companyId' in incoming()) || incoming().companyId == existing().companyId)
         && incoming().version == existing().version + 1
         && incoming().updatedAt == request.time
         && isStaffOrAbove();

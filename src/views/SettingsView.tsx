@@ -36,9 +36,19 @@ export const SettingsView: React.FC = () => {
           </div>
           <div className="text-xs text-slate-600 dark:text-slate-400 space-y-1">
             <div><strong>{COMPANY_INFO.appName}</strong> · v{APP_VERSION}</div>
-            <div>{tr(lang, 'অটোমেটিক আপডেট সনাক্তকরণ সক্রিয় (অসমাপ্ত এন্ট্রি সুরক্ষিত থাকে)।', 'Auto update detection enabled (unsaved entries are protected).')}</div>
+            <div>{tr(lang, 'দুই কোম্পানি: San Marine Survey & Inspection ও Seaquant Marine Services।', 'Two Companies: San Marine Survey & Inspection & Seaquant Marine Services.')}</div>
+            <div>{tr(lang, 'নতুন আপডেট এলে উপরের সবুজ ব্যানারে "আপডেট করুন" দেখাবে (কোনো ডেটা হারাবে না)।', 'When a new release deploys, a green "Update Now" banner appears at the top (zero data loss).')}</div>
           </div>
-          <PWAInstallButton compact />
+          <div className="flex flex-wrap items-center gap-2">
+            <PWAInstallButton compact />
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              {tr(lang, 'আপডেট চেক করুন', 'Check Update')}
+            </button>
+          </div>
         </div>
       </div>
 

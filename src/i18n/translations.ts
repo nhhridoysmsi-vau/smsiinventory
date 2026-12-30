@@ -3,6 +3,8 @@ import { AppLanguage, MasterType, NavRoute, TxStatus, TxType, UserRole, UserStat
 export const COMPANY_INFO = {
   appName: 'SMSI INVENTORY PRO',
   companyName: 'SAN MARINE SURVEY & INSPECTION',
+  groupName: 'San Marine & Seaquant Marine',
+  groupNameBn: 'স্যান মেরিন ও সিকোয়ান্ট মেরিন',
   tagline: 'Smart Inventory. Secure Records. Complete Control.',
   taglineBn: 'স্মার্ট ইনভেন্টরি। নিরাপদ রেকর্ড। পূর্ণ নিয়ন্ত্রণ।',
   currency: 'BDT (৳)',

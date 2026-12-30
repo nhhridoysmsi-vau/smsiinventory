@@ -4,13 +4,13 @@ import { useAuth } from '../context/AuthContext';
 import { useERP } from '../context/ERPContext';
 import { MasterType, TxStatus, TxType } from '../types/erp';
 import { canPerform, tr } from '../i18n/translations';
-import { formatQty, getDhakaNow, makeSafeId, unscaleQty } from '../utils/units';
+import { formatQty, getCompanyMeta, getDhakaNow, makeSafeId, normalizeCompanyId, unscaleQty } from '../utils/units';
 import { postMaterialReturn } from '../services/inventoryEngine';
 import { getFriendlyBnError } from '../lib/firebase';
 
 export const ReturnView: React.FC = () => {
   const { profile } = useAuth();
-  const { lang, items, masterData, transactions, routeParam, showToast } = useERP();
+  const { lang, activeCompany, items, masterData, transactions, routeParam, showToast } = useERP();
   const canPost = canPerform(profile?.role, 'staff');
 
   const warehouses = useMemo(
@@ -24,13 +24,21 @@ export const ReturnView: React.FC = () => {
       (t) =>
         t.type === TxType.ISSUE &&
         t.status !== TxStatus.REVERSED &&
-        (t.returnedQtyScaled || 0) < t.qtyScaled
+        (t.returnedQtyScaled || 0) < t.qtyScaled &&
+        (activeCompany === 'all' || normalizeCompanyId(t.companyId) === activeCompany)
     );
-  }, [transactions]);
+  }, [transactions, activeCompany]);
 
   const returnHistory = useMemo(
-    () => transactions.filter((t) => t.type === TxType.RETURN).slice(0, 50),
-    [transactions]
+    () =>
+      transactions
+        .filter(
+          (t) =>
+            t.type === TxType.RETURN &&
+            (activeCompany === 'all' || normalizeCompanyId(t.companyId) === activeCompany)
+        )
+        .slice(0, 50),
+    [transactions, activeCompany]
   );
 
   const now = getDhakaNow();
@@ -140,9 +148,10 @@ export const ReturnView: React.FC = () => {
                 <option value="">{tr(lang, 'ইস্যু চালান বেছে নিন...', 'Select an issue challan...')}</option>
                 {openIssues.map((t) => {
                   const rem = t.qtyScaled - (t.returnedQtyScaled || 0);
+                  const co = getCompanyMeta(t.companyId);
                   return (
                     <option key={t.id} value={t.id}>
-                      {t.challanNo || t.txNumber} — {t.itemName} (বাকি: {unscaleQty(rem)} {t.unit}) · {t.recipientName || ''}
+                      [{co.code}] {t.challanNo || t.txNumber} — {t.itemName} (বাকি: {unscaleQty(rem)} {t.unit}) · {t.recipientName || ''}
                     </option>
                   );
                 })}
@@ -156,6 +165,10 @@ export const ReturnView: React.FC = () => {
             {selectedIssue && (
               <div className="sm:col-span-3 rounded-lg bg-slate-50 dark:bg-slate-900/40 border border-[var(--border-subtle)] p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
                 <div>
+                  <span className={`font-bold ${getCompanyMeta(selectedIssue.companyId).textClass}`}>
+                    {getCompanyMeta(selectedIssue.companyId).name}
+                  </span>
+                  {' · '}
                   <strong>{selectedIssue.itemName}</strong> · {selectedIssue.vesselName || '—'} · {selectedIssue.ghatName || '—'}
                 </div>
                 <div className="font-mono tabular-nums">
@@ -245,6 +258,7 @@ export const ReturnView: React.FC = () => {
             <thead className="bg-slate-50 dark:bg-slate-900/60 text-xs text-slate-500">
               <tr>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'তারিখ', 'Date')}</th>
+                <th className="px-4 py-3 text-left font-medium">{tr(lang, 'কোম্পানি', 'Company')}</th>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'রেফারেন্স / চালান', 'Ref Challan')}</th>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'আইটেম', 'Item')}</th>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'অবস্থা', 'Condition')}</th>
@@ -253,19 +267,25 @@ export const ReturnView: React.FC = () => {
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
               {returnHistory.length === 0 ? (
-                <tr><td colSpan={5} className="p-8 text-center text-xs text-slate-500">{tr(lang, 'কোনো রিটার্ন রেকর্ড নেই।', 'No return records yet.')}</td></tr>
+                <tr><td colSpan={6} className="p-8 text-center text-xs text-slate-500">{tr(lang, 'কোনো রিটার্ন রেকর্ড নেই।', 'No return records yet.')}</td></tr>
               ) : (
-                returnHistory.map((t) => (
-                  <tr key={t.id}>
-                    <td className="px-4 py-3 text-xs tabular-nums">{t.date}</td>
-                    <td className="px-4 py-3 font-mono text-xs">{t.txNumber} · {t.challanNo || '—'}</td>
-                    <td className="px-4 py-3 font-medium">{t.itemName}</td>
-                    <td className="px-4 py-3 text-xs">{t.condition || 'good'}</td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold">
-                      {formatQty(t.qtyScaled, t.unit, lang)}
-                    </td>
-                  </tr>
-                ))
+                returnHistory.map((t) => {
+                  const co = getCompanyMeta(t.companyId);
+                  return (
+                    <tr key={t.id}>
+                      <td className="px-4 py-3 text-xs tabular-nums">{t.date}</td>
+                      <td className={`px-4 py-3 text-xs font-semibold whitespace-nowrap ${co.textClass}`}>
+                        {lang === 'bn' ? co.shortNameBn : co.shortName}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs">{t.txNumber} · {t.challanNo || '—'}</td>
+                      <td className="px-4 py-3 font-medium">{t.itemName}</td>
+                      <td className="px-4 py-3 text-xs">{t.condition || 'good'}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold">
+                        {formatQty(t.qtyScaled, t.unit, lang)}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

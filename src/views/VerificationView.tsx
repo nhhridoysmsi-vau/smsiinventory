@@ -4,14 +4,33 @@ import { ClipboardCheck, CheckCircle2, XCircle } from 'lucide-react';
 import { db, getFriendlyBnError } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useERP } from '../context/ERPContext';
-import { MasterType } from '../types/erp';
+import { CompanyId, MasterType } from '../types/erp';
 import { canPerform, tr } from '../i18n/translations';
-import { buildBalanceId, formatQty, getDhakaNow, makeSafeId, scaleQty, unscaleQty } from '../utils/units';
+import {
+  buildBalanceId,
+  formatQty,
+  getCompanyMeta,
+  getDhakaNow,
+  makeSafeId,
+  normalizeCompanyId,
+  scaleQty,
+  unscaleQty,
+} from '../utils/units';
 import { approveVerificationAdjustment, logAudit } from '../services/inventoryEngine';
+import { CompanyPicker } from '../components/CompanyPicker';
 
 export const VerificationView: React.FC = () => {
   const { profile } = useAuth();
-  const { lang, items, masterData, stockBalances, verifications, showToast } = useERP();
+  const {
+    lang,
+    activeCompany,
+    entryDefaultCompany,
+    items,
+    masterData,
+    stockBalances,
+    verifications,
+    showToast,
+  } = useERP();
   const canPost = canPerform(profile?.role, 'staff');
   const isAdmin = canPerform(profile?.role, 'admin');
 
@@ -26,6 +45,7 @@ export const VerificationView: React.FC = () => {
     return m;
   }, [stockBalances]);
 
+  const [companyId, setCompanyId] = useState<CompanyId>(entryDefaultCompany);
   const [date, setDate] = useState(getDhakaNow().date);
   const [itemId, setItemId] = useState('');
   const [locationId, setLocationId] = useState(locations[0]?.id || 'wh_main');
@@ -33,19 +53,36 @@ export const VerificationView: React.FC = () => {
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
 
+  React.useEffect(() => {
+    if (activeCompany === 'smsi' || activeCompany === 'seaquant') {
+      setCompanyId(activeCompany);
+    }
+  }, [activeCompany]);
+
   const selectedItem = activeItems.find((i) => i.id === itemId);
-  const systemScaled = selectedItem ? balMap.get(buildBalanceId(selectedItem.id, locationId)) || 0 : 0;
+  const systemScaled = selectedItem ? balMap.get(buildBalanceId(selectedItem.id, locationId, companyId)) || 0 : 0;
   const physicalScaled = scaleQty(Number(physicalQty) || 0);
   const diffScaled = physicalQty !== '' ? physicalScaled - systemScaled : 0;
+
+  const visibleVerifications = useMemo(
+    () =>
+      verifications.filter(
+        (v) => activeCompany === 'all' || normalizeCompanyId(v.companyId) === activeCompany
+      ),
+    [verifications, activeCompany]
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!profile || !canPost || !selectedItem) return;
     const loc = locations.find((l) => l.id === locationId);
+    const co = getCompanyMeta(companyId);
     const id = makeSafeId('ver');
     setBusy(true);
     try {
       await setDoc(doc(db, 'verifications', id), {
+        companyId: co.id,
+        companyName: co.name,
         date,
         itemId: selectedItem.id,
         itemCode: selectedItem.sku,
@@ -68,7 +105,7 @@ export const VerificationView: React.FC = () => {
         action: 'VERIFICATION_SUBMITTED',
         entityType: 'verification',
         entityId: id,
-        summary: `ফিজিক্যাল গণনা জমা: ${selectedItem.name} (সিস্টেম: ${unscaleQty(systemScaled)}, বাস্তব: ${unscaleQty(physicalScaled)} ${selectedItem.baseUnitCode})`,
+        summary: `[${co.shortName}] ফিজিক্যাল গণনা জমা: ${selectedItem.name} (সিস্টেম: ${unscaleQty(systemScaled)}, বাস্তব: ${unscaleQty(physicalScaled)} ${selectedItem.baseUnitCode})`,
       });
       setPhysicalQty('');
       setReason('');
@@ -90,6 +127,15 @@ export const VerificationView: React.FC = () => {
               {tr(lang, 'ফিজিক্যাল স্টক ভেরিফিকেশন (গণনা)', 'Physical Stock Verification')}
             </h2>
           </div>
+
+          <CompanyPicker
+            value={companyId}
+            onChange={setCompanyId}
+            lang={lang}
+            compact
+            labelBn="কোন কোম্পানির স্টক গণনা করছেন? *"
+            labelEn="Verifying stock for which company? *"
+          />
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
             <div>
@@ -154,21 +200,29 @@ export const VerificationView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
-              {verifications.length === 0 ? (
+              {visibleVerifications.length === 0 ? (
                 <tr><td colSpan={7} className="p-8 text-center text-xs text-slate-500">{tr(lang, 'কোনো ভেরিফিকেশন রেকর্ড নেই।', 'No verification records yet.')}</td></tr>
               ) : (
-                verifications.map((v) => (
-                  <tr key={v.id} className={v.diffQtyScaled !== 0 && v.status === 'pending' ? 'bg-amber-50/40 dark:bg-amber-900/10' : ''}>
-                    <td className="px-4 py-3 text-xs tabular-nums">{v.date}</td>
-                    <td className="px-4 py-3">
-                      <div className="font-medium">{v.itemName}</div>
-                      <div className="text-xs text-slate-500">{v.locationName} · {v.verifiedByName}</div>
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums text-xs">{formatQty(v.systemQtyScaled, v.unit, lang)}</td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums text-xs font-semibold">{formatQty(v.physicalQtyScaled, v.unit, lang)}</td>
-                    <td className={`px-4 py-3 text-right font-mono tabular-nums text-xs font-bold ${v.diffQtyScaled !== 0 ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700'}`}>
-                      {v.diffQtyScaled > 0 ? '+' : ''}{formatQty(v.diffQtyScaled, v.unit, lang)}
-                    </td>
+                visibleVerifications.map((v) => {
+                  const co = getCompanyMeta(v.companyId);
+                  return (
+                    <tr key={v.id} className={v.diffQtyScaled !== 0 && v.status === 'pending' ? 'bg-amber-50/40 dark:bg-amber-900/10' : ''}>
+                      <td className="px-4 py-3 text-xs tabular-nums">{v.date}</td>
+                      <td className="px-4 py-3">
+                        <div className="font-medium">{v.itemName}</div>
+                        <div className="text-xs text-slate-500">
+                          <span className={`font-semibold ${co.textClass}`}>
+                            {lang === 'bn' ? co.shortNameBn : co.shortName}
+                          </span>
+                          {' · '}
+                          {v.locationName} · {v.verifiedByName}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-xs">{formatQty(v.systemQtyScaled, v.unit, lang)}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-xs font-semibold">{formatQty(v.physicalQtyScaled, v.unit, lang)}</td>
+                      <td className={`px-4 py-3 text-right font-mono tabular-nums text-xs font-bold ${v.diffQtyScaled !== 0 ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700'}`}>
+                        {v.diffQtyScaled > 0 ? '+' : ''}{formatQty(v.diffQtyScaled, v.unit, lang)}
+                      </td>
                     <td className="px-4 py-3 text-xs font-medium">{v.status}</td>
                     {isAdmin && (
                       <td className="px-4 py-3 text-right whitespace-nowrap">
@@ -209,7 +263,8 @@ export const VerificationView: React.FC = () => {
                       </td>
                     )}
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>

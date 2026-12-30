@@ -2,15 +2,17 @@ import React, { useMemo, useState } from 'react';
 import { Plus, Trash2, Save, ShoppingCart } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useERP } from '../context/ERPContext';
-import { MasterType, TxType } from '../types/erp';
+import { CompanyId, MasterType, TxType } from '../types/erp';
 import { canPerform, tr } from '../i18n/translations';
 import {
   formatBDT,
   formatBDTPlain,
   formatQty,
+  getCompanyMeta,
   getDhakaNow,
   isValidSafeUrl,
   makeSafeId,
+  normalizeCompanyId,
   resolveLocationId,
   validateUnitDecimal,
 } from '../utils/units';
@@ -18,6 +20,7 @@ import { postPurchaseBatch } from '../services/inventoryEngine';
 import { saveOfflineDraft } from '../services/offlineStore';
 import { getFriendlyBnError } from '../lib/firebase';
 import { useOnlineStatus } from '../hooks/usePWA';
+import { CompanyPicker } from '../components/CompanyPicker';
 
 interface LineState {
   itemId: string;
@@ -30,6 +33,8 @@ export const PurchaseView: React.FC = () => {
   const { profile } = useAuth();
   const {
     lang,
+    activeCompany,
+    entryDefaultCompany,
     items,
     units,
     masterData,
@@ -78,6 +83,7 @@ export const PurchaseView: React.FC = () => {
   const defaultLoc = knownLocations.find((l) => l.id === stickyPrefs.lastLocationId) || knownLocations[0];
   const now = getDhakaNow();
   const [txGroupId, setTxGroupId] = useState(() => makeSafeId('pur'));
+  const [companyId, setCompanyId] = useState<CompanyId>(entryDefaultCompany);
   const [date, setDate] = useState(now.date);
   const [time, setTime] = useState(now.time);
   const [invoiceNo, setInvoiceNo] = useState('');
@@ -92,13 +98,26 @@ export const PurchaseView: React.FC = () => {
   ]);
   const [busy, setBusy] = useState(false);
 
+  React.useEffect(() => {
+    if (activeCompany === 'smsi' || activeCompany === 'seaquant') {
+      setCompanyId(activeCompany);
+    }
+  }, [activeCompany]);
+
   const totalAmount = useMemo(() => {
     return lines.reduce((sum, l) => sum + (Number(l.qty) || 0) * (Number(l.unitPrice) || 0), 0);
   }, [lines]);
 
   const purchaseHistory = useMemo(
-    () => transactions.filter((t) => t.type === TxType.PURCHASE).slice(0, 50),
-    [transactions]
+    () =>
+      transactions
+        .filter(
+          (t) =>
+            t.type === TxType.PURCHASE &&
+            (activeCompany === 'all' || normalizeCompanyId(t.companyId) === activeCompany)
+        )
+        .slice(0, 50),
+    [transactions, activeCompany]
   );
 
   const handleSelectItem = (idx: number, itemId: string) => {
@@ -182,6 +201,7 @@ export const PurchaseView: React.FC = () => {
       await postPurchaseBatch({
         user: profile,
         txGroupId,
+        companyId,
         date,
         time,
         invoiceNo: invoiceNo.trim(),
@@ -196,7 +216,11 @@ export const PurchaseView: React.FC = () => {
         lines: mappedLines,
       });
 
-      updateStickyPrefs({ lastLocationId: resolvedLocationId, lastSupplierName: supplierName.trim() });
+      updateStickyPrefs({
+        lastLocationId: resolvedLocationId,
+        lastSupplierName: supplierName.trim(),
+        lastCompanyId: companyId,
+      });
       setTxGroupId(makeSafeId('pur'));
       setInvoiceNo('');
       setNotes('');
@@ -227,6 +251,15 @@ export const PurchaseView: React.FC = () => {
             </div>
             <span className="text-xs text-slate-500 font-mono">ID: {txGroupId.slice(0, 14)}</span>
           </div>
+
+          <CompanyPicker
+            value={companyId}
+            onChange={setCompanyId}
+            lang={lang}
+            compact
+            labelBn="কোন কোম্পানির নামে ক্রয়? *"
+            labelEn="Purchasing Company *"
+          />
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
             <div>
@@ -481,6 +514,7 @@ export const PurchaseView: React.FC = () => {
             <thead className="bg-slate-50 dark:bg-slate-900/60 text-xs text-slate-500">
               <tr>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'তারিখ', 'Date')}</th>
+                <th className="px-4 py-3 text-left font-medium">{tr(lang, 'কোম্পানি', 'Company')}</th>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'নম্বর / ইনভয়েস', 'No / Invoice')}</th>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'আইটেম', 'Item')}</th>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'সাপ্লায়ার', 'Supplier')}</th>
@@ -491,28 +525,39 @@ export const PurchaseView: React.FC = () => {
             <tbody className="divide-y divide-[var(--border-subtle)]">
               {purchaseHistory.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="p-8 text-center text-xs text-slate-500">
+                  <td colSpan={7} className="p-8 text-center text-xs text-slate-500">
                     {tr(lang, 'কোনো ক্রয় রেকর্ড নেই।', 'No purchase records yet.')}
                   </td>
                 </tr>
               ) : (
-                purchaseHistory.map((t) => (
-                  <tr key={t.id}>
-                    <td className="px-4 py-3 text-xs tabular-nums">{t.date}</td>
-                    <td className="px-4 py-3 text-xs font-mono">
-                      <div>{t.txNumber}</div>
-                      {t.invoiceNo && <div className="text-slate-500">{t.invoiceNo}</div>}
-                    </td>
-                    <td className="px-4 py-3 font-medium">{t.itemName}</td>
-                    <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-400">{t.supplierName || '—'}</td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold">
-                      {formatQty(t.qtyScaled, t.unit, lang)}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums">
-                      {formatBDT(t.totalAmountScaled, lang)}
-                    </td>
-                  </tr>
-                ))
+                purchaseHistory.map((t) => {
+                  const co = getCompanyMeta(t.companyId);
+                  return (
+                    <tr key={t.id}>
+                      <td className="px-4 py-3 text-xs tabular-nums">{t.date}</td>
+                      <td className={`px-4 py-3 text-xs font-semibold whitespace-nowrap ${co.textClass}`}>
+                        {lang === 'bn' ? co.shortNameBn : co.shortName}
+                      </td>
+                      <td className="px-4 py-3 text-xs font-mono">
+                        <div>{t.txNumber}</div>
+                        {t.invoiceNo && <div className="text-slate-500">{t.invoiceNo}</div>}
+                      </td>
+                      <td className="px-4 py-3 font-medium">{t.itemName}</td>
+                      <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-400">
+                        <div>{t.supplierName || '—'}</div>
+                        {t.destLocationName && (
+                          <div className="text-[11px] text-slate-400">{t.destLocationName}</div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold">
+                        {formatQty(t.qtyScaled, t.unit, lang)}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums">
+                        {formatBDT(t.totalAmountScaled, lang)}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

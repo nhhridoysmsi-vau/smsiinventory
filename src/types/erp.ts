@@ -52,6 +52,60 @@ export enum TxStatus {
 export type AppLanguage = 'bn' | 'en';
 export type ThemeMode = 'light' | 'dark' | 'maritime';
 
+export type CompanyId = 'smsi' | 'seaquant';
+export type CompanyFilter = 'all' | CompanyId;
+
+export interface CompanyMeta {
+  id: CompanyId;
+  code: string;
+  name: string;
+  shortName: string;
+  nameBn: string;
+  shortNameBn: string;
+  taglineBn: string;
+  taglineEn: string;
+  accentHex: string;
+  secondaryHex: string;
+  textClass: string;
+  activeBtnClass: string;
+  dotColorClass: string;
+}
+
+export const COMPANIES: Record<CompanyId, CompanyMeta> = {
+  smsi: {
+    id: 'smsi',
+    code: 'SMSI',
+    name: 'San Marine Survey & Inspection',
+    shortName: 'San Marine',
+    nameBn: 'স্যান মেরিন সার্ভে অ্যান্ড ইন্সপেকশন',
+    shortNameBn: 'স্যান মেরিন',
+    taglineBn: 'স্যান মেরিনের সকল মালামাল, ক্রয় ও বিতরণ হিসাব',
+    taglineEn: 'Dedicated inventory, purchases & issues for San Marine',
+    accentHex: '#064E3B',
+    secondaryHex: '#D4AF37',
+    textClass: 'text-emerald-700 dark:text-emerald-400',
+    activeBtnClass: 'bg-[#064E3B] text-white border-[#064E3B]',
+    dotColorClass: 'bg-emerald-600',
+  },
+  seaquant: {
+    id: 'seaquant',
+    code: 'SQMS',
+    name: 'Seaquant Marine Services',
+    shortName: 'Seaquant',
+    nameBn: 'সিকোয়ান্ট মেরিন সার্ভিসেস',
+    shortNameBn: 'সিকোয়ান্ট',
+    taglineBn: 'সিকোয়ান্ট মেরিনের সকল মালামাল, ক্রয় ও বিতরণ হিসাব',
+    taglineEn: 'Dedicated inventory, purchases & issues for Seaquant Marine',
+    accentHex: '#0C4A6E',
+    secondaryHex: '#38BDF8',
+    textClass: 'text-sky-700 dark:text-sky-400',
+    activeBtnClass: 'bg-[#0C4A6E] text-white border-[#0C4A6E]',
+    dotColorClass: 'bg-sky-600',
+  },
+};
+
+export const COMPANY_LIST: CompanyMeta[] = [COMPANIES.smsi, COMPANIES.seaquant];
+
 export type NavRoute =
   | 'dashboard'
   | 'quick_entry'
@@ -166,7 +220,9 @@ export interface InventoryItem {
 }
 
 export interface StockBalance {
-  id: string; // `${itemId}__${locationId}`
+  id: string; // `${itemId}__${locationId}` (smsi) or `sq__${itemId}__${locationId}` (seaquant)
+  companyId?: CompanyId;
+  companyName?: string;
   itemId: string;
   itemCode?: string;
   itemName: string;
@@ -194,6 +250,8 @@ export interface StockBalance {
 export interface InventoryTransaction {
   id: string;
   txNumber: string;
+  companyId?: CompanyId;
+  companyName?: string;
   type: TxType;
   date: string; // YYYY-MM-DD (Asia/Dhaka)
   time?: string; // HH:mm
@@ -244,6 +302,8 @@ export interface InventoryTransaction {
 
 export interface StockVerification {
   id: string;
+  companyId?: CompanyId;
+  companyName?: string;
   date: string;
   itemId: string;
   itemCode?: string;
@@ -349,5 +409,5 @@ export interface OfflineDraft {
 }
 
 export const SUPER_ADMIN_EMAIL = 'nhhridoysmsi@gmail.com';
-export const APP_VERSION = '2.0.0';
+export const APP_VERSION = '2.1.0';
 export const BACKUP_SCHEMA_VERSION = 'SMSI-ERP-2.0';

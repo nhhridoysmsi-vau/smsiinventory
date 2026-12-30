@@ -1,4 +1,19 @@
-import { AlternateUnitConversion, AppLanguage, MeasurementUnit } from '../types/erp';
+import {
+  AlternateUnitConversion,
+  AppLanguage,
+  COMPANIES,
+  CompanyId,
+  CompanyMeta,
+  MeasurementUnit,
+} from '../types/erp';
+
+export function normalizeCompanyId(companyId?: string | null): CompanyId {
+  return companyId === 'seaquant' ? 'seaquant' : 'smsi';
+}
+
+export function getCompanyMeta(companyId?: string | null): CompanyMeta {
+  return COMPANIES[normalizeCompanyId(companyId)];
+}
 
 // Exact scaled integer arithmetic (4 decimal places precision) to eliminate floating-point errors
 export const QTY_SCALE = 10000;
@@ -149,7 +164,18 @@ export function makeTxNumber(typePrefix: string): string {
   return `${typePrefix}-${compact}-${rand}`;
 }
 
-export function buildBalanceId(itemId: string, locationId: string): string {
+export function buildBalanceId(
+  itemId: string,
+  locationId: string,
+  companyId?: CompanyId | null
+): string {
+  const co = normalizeCompanyId(companyId);
+  if (co === 'seaquant') {
+    const a = itemId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+    const b = locationId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+    return `sq__${a}__${b}`;
+  }
+  // Keep San Marine IDs identical to legacy docs so existing stock never breaks
   const a = itemId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 56);
   const b = locationId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 56);
   return `${a}__${b}`;

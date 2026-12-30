@@ -1,10 +1,10 @@
 import React, { useMemo, useState } from 'react';
-import { FileSpreadsheet, FileText, Printer, Share2 } from 'lucide-react';
+import { Building2, FileSpreadsheet, FileText, Printer, Share2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useERP } from '../context/ERPContext';
 import { COMPANY_INFO, tr } from '../i18n/translations';
-import { TxStatus, TxType } from '../types/erp';
-import { getDhakaNow, unscaleMoney, unscaleQty } from '../utils/units';
+import { COMPANIES, COMPANY_LIST, TxStatus, TxType } from '../types/erp';
+import { formatBDT, formatNumber, getCompanyMeta, getDhakaNow, normalizeCompanyId, unscaleMoney, unscaleQty } from '../utils/units';
 import {
   buildWhatsAppSummary,
   exportRowsToCSV,
@@ -13,6 +13,7 @@ import {
 import { logAudit } from '../services/inventoryEngine';
 
 type ReportKind =
+  | 'company_comparison'
   | 'daily_stock'
   | 'monthly'
   | 'yearly'
@@ -30,6 +31,7 @@ type ReportKind =
   | 'pending_approval';
 
 const REPORT_LIST: Array<{ id: ReportKind; bn: string; en: string }> = [
+  { id: 'company_comparison', bn: 'কোম্পানি-ভিত্তিক তুলনা রিপোর্ট', en: 'Company Comparison Summary' },
   { id: 'daily_stock', bn: 'দৈনিক স্টক রিপোর্ট', en: 'Daily Stock Report' },
   { id: 'monthly', bn: 'মাসিক ইনভেন্টরি রিপোর্ট', en: 'Monthly Inventory Report' },
   { id: 'yearly', bn: 'বার্ষিক ইনভেন্টরি রিপোর্ট', en: 'Yearly Inventory Report' },
@@ -49,7 +51,17 @@ const REPORT_LIST: Array<{ id: ReportKind; bn: string; en: string }> = [
 
 export const ReportsView: React.FC = () => {
   const { profile } = useAuth();
-  const { lang, stockBalances, transactions, verifications, correctionRequests, auditLogs, showToast } = useERP();
+  const {
+    lang,
+    activeCompany,
+    setActiveCompany,
+    stockBalances,
+    transactions,
+    verifications,
+    correctionRequests,
+    auditLogs,
+    showToast,
+  } = useERP();
 
   const [kind, setKind] = useState<ReportKind>('daily_stock');
   const [dateFrom, setDateFrom] = useState(getDhakaNow().date.slice(0, 7) + '-01');
@@ -57,16 +69,128 @@ export const ReportsView: React.FC = () => {
 
   const reportDef = REPORT_LIST.find((r) => r.id === kind)!;
 
+  const companyFilteredBalances = useMemo(
+    () =>
+      activeCompany === 'all'
+        ? stockBalances
+        : stockBalances.filter((b) => normalizeCompanyId(b.companyId) === activeCompany),
+    [stockBalances, activeCompany]
+  );
+
+  const companyFilteredTx = useMemo(
+    () =>
+      activeCompany === 'all'
+        ? transactions
+        : transactions.filter((t) => normalizeCompanyId(t.companyId) === activeCompany),
+    [transactions, activeCompany]
+  );
+
+  const companyFilteredVerifications = useMemo(
+    () =>
+      activeCompany === 'all'
+        ? verifications
+        : verifications.filter((v) => normalizeCompanyId(v.companyId) === activeCompany),
+    [verifications, activeCompany]
+  );
+
+  const companyComparison = useMemo(() => {
+    const inRange = (d: string) => (!dateFrom || d >= dateFrom) && (!dateTo || d <= dateTo);
+    return COMPANY_LIST.map((co) => {
+      const cBals = stockBalances.filter((b) => normalizeCompanyId(b.companyId) === co.id);
+      const cTxs = transactions.filter((t) => normalizeCompanyId(t.companyId) === co.id);
+      const cRangeTxs = cTxs.filter((t) => inRange(t.date) && t.status !== TxStatus.REVERSED);
+
+      let purchaseBDTScaled = 0;
+      let paidBDTScaled = 0;
+      let dueBDTScaled = 0;
+      let purchaseCount = 0;
+      let issueCount = 0;
+      let returnCount = 0;
+      let damageCount = 0;
+
+      for (const t of cRangeTxs) {
+        if (t.type === TxType.PURCHASE) {
+          purchaseCount++;
+          const amt = t.totalAmountScaled || 0;
+          purchaseBDTScaled += amt;
+          if (t.paymentStatus === 'paid' || !t.paymentStatus) paidBDTScaled += amt;
+          else dueBDTScaled += amt;
+        } else if (t.type === TxType.ISSUE) {
+          issueCount++;
+        } else if (t.type === TxType.RETURN) {
+          returnCount++;
+        } else if ([TxType.DAMAGE, TxType.LOST, TxType.UNUSABLE, TxType.CONSUMED, TxType.WRITE_OFF].includes(t.type)) {
+          damageCount++;
+        }
+      }
+
+      const pendingReturns = cTxs.filter(
+        (t) =>
+          t.type === TxType.ISSUE &&
+          t.status !== TxStatus.REVERSED &&
+          t.isReturnable &&
+          (t.returnedQtyScaled || 0) < t.qtyScaled
+      ).length;
+
+      const uniqueStockedItems = new Set(cBals.filter((b) => (b.usableScaled || 0) > 0).map((b) => b.itemId)).size;
+
+      return {
+        co,
+        purchaseCount,
+        purchaseBDTScaled,
+        paidBDTScaled,
+        dueBDTScaled,
+        issueCount,
+        returnCount,
+        pendingReturns,
+        damageCount,
+        uniqueStockedItems,
+      };
+    });
+  }, [stockBalances, transactions, dateFrom, dateTo]);
+
   const { columns, rows } = useMemo((): {
     columns: string[];
     rows: Array<Record<string, string | number>>;
   } => {
     const inRange = (d: string) => (!dateFrom || d >= dateFrom) && (!dateTo || d <= dateTo);
+    const coLabel = (cid?: string) => getCompanyMeta(cid).shortName;
 
+    if (kind === 'company_comparison') {
+      return {
+        columns: [
+          'Company',
+          'Code',
+          'Stocked_Items',
+          'Purchases',
+          'Purchase_BDT',
+          'Paid_BDT',
+          'Due_BDT',
+          'Issues',
+          'Returns',
+          'Pending_Returns',
+          'Damage_Loss',
+        ],
+        rows: companyComparison.map((c) => ({
+          Company: c.co.name,
+          Code: c.co.code,
+          Stocked_Items: c.uniqueStockedItems,
+          Purchases: c.purchaseCount,
+          Purchase_BDT: unscaleMoney(c.purchaseBDTScaled),
+          Paid_BDT: unscaleMoney(c.paidBDTScaled),
+          Due_BDT: unscaleMoney(c.dueBDTScaled),
+          Issues: c.issueCount,
+          Returns: c.returnCount,
+          Pending_Returns: c.pendingReturns,
+          Damage_Loss: c.damageCount,
+        })),
+      };
+    }
     if (kind === 'daily_stock' || kind === 'opening_closing') {
       return {
-        columns: ['Item', 'Location', 'Unit', 'Opening', 'Purchase', 'Issue', 'Return', 'Damage/Lost', 'Usable', 'Outstanding'],
-        rows: stockBalances.map((b) => ({
+        columns: ['Company', 'Item', 'Location', 'Unit', 'Opening', 'Purchase', 'Issue', 'Return', 'Damage/Lost', 'Usable', 'Outstanding'],
+        rows: companyFilteredBalances.map((b) => ({
+          Company: coLabel(b.companyId),
           Item: b.itemName,
           Location: b.locationName,
           Unit: b.unit,
@@ -81,11 +205,12 @@ export const ReportsView: React.FC = () => {
       };
     }
     if (kind === 'purchase' || kind === 'supplier') {
-      const list = transactions.filter((t) => t.type === TxType.PURCHASE && t.status !== TxStatus.REVERSED && inRange(t.date));
+      const list = companyFilteredTx.filter((t) => t.type === TxType.PURCHASE && t.status !== TxStatus.REVERSED && inRange(t.date));
       return {
-        columns: ['Date', 'TxNo', 'Supplier', 'Item', 'Qty', 'Unit', 'Rate_BDT', 'Total_BDT', 'Payment'],
+        columns: ['Date', 'Company', 'TxNo', 'Supplier', 'Item', 'Qty', 'Unit', 'Rate_BDT', 'Total_BDT', 'Payment'],
         rows: list.map((t) => ({
           Date: t.date,
+          Company: coLabel(t.companyId),
           TxNo: t.txNumber,
           Supplier: t.supplierName || '—',
           Item: t.itemName,
@@ -98,11 +223,12 @@ export const ReportsView: React.FC = () => {
       };
     }
     if (kind === 'distribution' || kind === 'vessel' || kind === 'ghat') {
-      const list = transactions.filter((t) => t.type === TxType.ISSUE && t.status !== TxStatus.REVERSED && inRange(t.date));
+      const list = companyFilteredTx.filter((t) => t.type === TxType.ISSUE && t.status !== TxStatus.REVERSED && inRange(t.date));
       return {
-        columns: ['Date', 'Challan', 'Vessel', 'Ghat', 'Recipient', 'Item', 'Qty', 'Unit'],
+        columns: ['Date', 'Company', 'Challan', 'Vessel', 'Ghat', 'Recipient', 'Item', 'Qty', 'Unit'],
         rows: list.map((t) => ({
           Date: t.date,
+          Company: coLabel(t.companyId),
           Challan: t.challanNo || t.txNumber,
           Vessel: t.vesselName || '—',
           Ghat: t.ghatName || '—',
@@ -114,11 +240,12 @@ export const ReportsView: React.FC = () => {
       };
     }
     if (kind === 'return') {
-      const list = transactions.filter((t) => t.type === TxType.RETURN && inRange(t.date));
+      const list = companyFilteredTx.filter((t) => t.type === TxType.RETURN && inRange(t.date));
       return {
-        columns: ['Date', 'ReturnNo', 'RefChallan', 'Item', 'Qty', 'Unit', 'Condition', 'ReturnedBy'],
+        columns: ['Date', 'Company', 'ReturnNo', 'RefChallan', 'Item', 'Qty', 'Unit', 'Condition', 'ReturnedBy'],
         rows: list.map((t) => ({
           Date: t.date,
+          Company: coLabel(t.companyId),
           ReturnNo: t.txNumber,
           RefChallan: t.challanNo || '—',
           Item: t.itemName,
@@ -130,13 +257,14 @@ export const ReportsView: React.FC = () => {
       };
     }
     if (kind === 'employee_outstanding') {
-      const list = transactions.filter(
+      const list = companyFilteredTx.filter(
         (t) => t.type === TxType.ISSUE && t.status !== TxStatus.REVERSED && (t.returnedQtyScaled || 0) < t.qtyScaled
       );
       return {
-        columns: ['Date', 'Challan', 'Recipient', 'Vessel', 'Item', 'Issued', 'Returned', 'Remaining', 'Unit', 'DueDate'],
+        columns: ['Date', 'Company', 'Challan', 'Recipient', 'Vessel', 'Item', 'Issued', 'Returned', 'Remaining', 'Unit', 'DueDate'],
         rows: list.map((t) => ({
           Date: t.date,
+          Company: coLabel(t.companyId),
           Challan: t.challanNo || t.txNumber,
           Recipient: t.recipientName || '—',
           Vessel: t.vesselName || '—',
@@ -150,15 +278,16 @@ export const ReportsView: React.FC = () => {
       };
     }
     if (kind === 'damage_lost') {
-      const list = transactions.filter(
+      const list = companyFilteredTx.filter(
         (t) =>
           [TxType.DAMAGE, TxType.LOST, TxType.UNUSABLE, TxType.CONSUMED, TxType.WRITE_OFF].includes(t.type) &&
           inRange(t.date)
       );
       return {
-        columns: ['Date', 'Type', 'Item', 'Qty', 'Unit', 'Location', 'Reason', 'Responsible'],
+        columns: ['Date', 'Company', 'Type', 'Item', 'Qty', 'Unit', 'Location', 'Reason', 'Responsible'],
         rows: list.map((t) => ({
           Date: t.date,
+          Company: coLabel(t.companyId),
           Type: t.type,
           Item: t.itemName,
           Qty: unscaleQty(t.qtyScaled),
@@ -171,9 +300,10 @@ export const ReportsView: React.FC = () => {
     }
     if (kind === 'verification') {
       return {
-        columns: ['Date', 'Item', 'Location', 'System', 'Physical', 'Diff', 'Unit', 'Status', 'VerifiedBy'],
-        rows: verifications.map((v) => ({
+        columns: ['Date', 'Company', 'Item', 'Location', 'System', 'Physical', 'Diff', 'Unit', 'Status', 'VerifiedBy'],
+        rows: companyFilteredVerifications.map((v) => ({
           Date: v.date,
+          Company: coLabel(v.companyId),
           Item: v.itemName,
           Location: v.locationName,
           System: unscaleQty(v.systemQtyScaled),
@@ -199,10 +329,11 @@ export const ReportsView: React.FC = () => {
     }
     if (kind === 'pending_approval') {
       return {
-        columns: ['Type', 'Reference', 'Reason', 'RequestedBy', 'Status'],
+        columns: ['Type', 'Company', 'Reference', 'Reason', 'RequestedBy', 'Status'],
         rows: [
-          ...verifications.filter((v) => v.status === 'pending').map((v) => ({
+          ...companyFilteredVerifications.filter((v) => v.status === 'pending').map((v) => ({
             Type: 'Verification',
+            Company: coLabel(v.companyId),
             Reference: v.itemName,
             Reason: v.reason || 'Stock mismatch',
             RequestedBy: v.verifiedByName || '—',
@@ -210,6 +341,7 @@ export const ReportsView: React.FC = () => {
           })),
           ...correctionRequests.filter((c) => c.status === 'pending').map((c) => ({
             Type: 'Correction',
+            Company: '—',
             Reference: c.txNumber,
             Reason: c.reason,
             RequestedBy: c.requestedByName || '—',
@@ -218,12 +350,12 @@ export const ReportsView: React.FC = () => {
         ],
       };
     }
-    // monthly / yearly general movement
-    const list = transactions.filter((t) => inRange(t.date));
+    const list = companyFilteredTx.filter((t) => inRange(t.date));
     return {
-      columns: ['Date', 'TxNo', 'Type', 'Item', 'Qty', 'Unit', 'Amount_BDT', 'VesselOrSupplier', 'Status'],
+      columns: ['Date', 'Company', 'TxNo', 'Type', 'Item', 'Qty', 'Unit', 'Amount_BDT', 'VesselOrSupplier', 'Status'],
       rows: list.map((t) => ({
         Date: t.date,
+        Company: coLabel(t.companyId),
         TxNo: t.txNumber,
         Type: t.type,
         Item: t.itemName,
@@ -234,31 +366,50 @@ export const ReportsView: React.FC = () => {
         Status: t.status,
       })),
     };
-  }, [kind, dateFrom, dateTo, stockBalances, transactions, verifications, correctionRequests, auditLogs]);
+  }, [kind, dateFrom, dateTo, companyComparison, companyFilteredBalances, companyFilteredTx, companyFilteredVerifications, correctionRequests, auditLogs]);
+
+  const headerCompanyName =
+    activeCompany === 'all' ? COMPANY_INFO.groupName : COMPANIES[activeCompany].name;
+  const headerCompanyCode =
+    activeCompany === 'all' ? 'SMSI & SQMS' : COMPANIES[activeCompany].code;
+  const headerBorderClass =
+    activeCompany === 'seaquant'
+      ? 'border-[#0C4A6E]'
+      : activeCompany === 'smsi'
+        ? 'border-[#064E3B]'
+        : 'border-[#081220]';
+  const headerTitleColor =
+    activeCompany === 'seaquant'
+      ? 'text-[#0C4A6E] dark:text-sky-400'
+      : 'text-[#064E3B] dark:text-[#D4AF37]';
 
   const handleXLSX = () => {
-    exportRowsToXLSX(reportDef.en, rows, `SMSI_${kind}_${getDhakaNow().date}.xlsx`);
+    const tag = activeCompany === 'all' ? 'ALL' : COMPANIES[activeCompany].code;
+    exportRowsToXLSX(reportDef.en, rows, `${tag}_${kind}_${getDhakaNow().date}.xlsx`);
     if (profile) {
       void logAudit({
         user: profile,
         action: 'REPORT_EXPORTED_XLSX',
         entityType: 'report',
-        summary: `Excel রিপোর্ট এক্সপোর্ট: ${reportDef.bn} (${rows.length} সারি)`,
+        summary: `[${tag}] Excel রিপোর্ট এক্সপোর্ট: ${reportDef.bn} (${rows.length} সারি)`,
       });
     }
     showToast('success', tr(lang, 'Excel (.xlsx) ফাইল ডাউনলোড হয়েছে।', 'Excel (.xlsx) exported.'));
   };
 
   const handleCSV = () => {
-    exportRowsToCSV(rows, `SMSI_${kind}_${getDhakaNow().date}.csv`);
+    const tag = activeCompany === 'all' ? 'ALL' : COMPANIES[activeCompany].code;
+    exportRowsToCSV(rows, `${tag}_${kind}_${getDhakaNow().date}.csv`);
     showToast('success', tr(lang, 'CSV ফাইল ডাউনলোড হয়েছে।', 'CSV exported.'));
   };
 
   const handleWhatsAppCopy = async () => {
     const text = buildWhatsAppSummary({
       title: reportDef.bn,
+      companyName: headerCompanyName,
       dateRange: `${dateFrom} → ${dateTo}`,
       highlights: [
+        `কোম্পানি: ${headerCompanyName}`,
         `মোট রেকর্ড: ${rows.length} টি`,
         ...rows.slice(0, 5).map((r) =>
           columns.slice(0, 4).map((c) => `${c}: ${r[c]}`).join(' | ')
@@ -275,9 +426,85 @@ export const ReportsView: React.FC = () => {
 
   return (
     <div className="space-y-5">
+      {/* Side-by-side Company Comparison Strip */}
+      <div className="no-print grid grid-cols-1 md:grid-cols-2 gap-4">
+        {companyComparison.map((c) => {
+          const isSelected = activeCompany === c.co.id;
+          return (
+            <button
+              key={c.co.id}
+              type="button"
+              onClick={() => setActiveCompany(isSelected ? 'all' : c.co.id)}
+              className={`rounded-xl border p-4 text-left transition-colors cursor-pointer ${
+                isSelected
+                  ? c.co.id === 'seaquant'
+                    ? 'border-[#0C4A6E] bg-sky-50/70 dark:bg-sky-950/30'
+                    : 'border-[#064E3B] bg-emerald-50/70 dark:bg-emerald-950/30'
+                  : 'border-[var(--border-subtle)] bg-[var(--surface-bg)] hover:border-slate-300 dark:hover:border-slate-600'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <div className="min-w-0">
+                  <div className={`text-sm font-bold truncate flex items-center gap-2 ${c.co.textClass}`}>
+                    <Building2 className="h-4 w-4 shrink-0" />
+                    <span className="truncate">{c.co.name}</span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    {c.co.code} · {dateFrom} → {dateTo}
+                  </div>
+                </div>
+                <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 shrink-0">
+                  {isSelected ? tr(lang, 'ফিল্টার সক্রিয়', 'Active Filter') : tr(lang, 'ফিল্টার করুন', 'Filter')}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                <div>
+                  <div className="text-slate-500 dark:text-slate-400">{tr(lang, 'মোট ক্রয়', 'Purchased')}</div>
+                  <div className="font-mono tabular-nums font-bold text-slate-900 dark:text-white mt-0.5">
+                    {formatBDT(c.purchaseBDTScaled, lang)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 dark:text-slate-400">{tr(lang, 'পরিশোধ / বাকি', 'Paid / Due')}</div>
+                  <div className="font-mono tabular-nums text-slate-700 dark:text-slate-300 mt-0.5">
+                    {formatBDT(c.paidBDTScaled, lang)}
+                    {c.dueBDTScaled > 0 && (
+                      <span className="block text-rose-600 dark:text-rose-400">
+                        {tr(lang, 'বাকি:', 'Due:')} {formatBDT(c.dueBDTScaled, lang)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 dark:text-slate-400">{tr(lang, 'ইস্যু / রিটার্ন', 'Issue / Return')}</div>
+                  <div className="font-mono tabular-nums font-semibold text-slate-900 dark:text-white mt-0.5">
+                    {formatNumber(c.issueCount, lang, 0)} / {formatNumber(c.returnCount, lang, 0)}
+                    {c.pendingReturns > 0 && (
+                      <span className="block text-amber-600 dark:text-amber-400 font-normal">
+                        {tr(lang, `বকেয়া: ${c.pendingReturns}`, `Due: ${c.pendingReturns}`)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 dark:text-slate-400">{tr(lang, 'মজুদ / নষ্ট', 'Stocked / Dmg')}</div>
+                  <div className="font-mono tabular-nums font-semibold text-slate-900 dark:text-white mt-0.5">
+                    {formatNumber(c.uniqueStockedItems, lang, 0)} /{' '}
+                    <span className={c.damageCount > 0 ? 'text-rose-600 dark:text-rose-400' : ''}>
+                      {formatNumber(c.damageCount, lang, 0)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Filters & Export Toolbar */}
       <div className="no-print grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div className="lg:col-span-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-bg)] p-4">
-          <label className="block text-xs font-bold mb-2">{tr(lang, 'রিপোর্ট নির্বাচন করুন (১৫টি)', 'Select Report (15)')}</label>
+          <label className="block text-xs font-bold mb-2">{tr(lang, 'রিপোর্ট নির্বাচন করুন (১৬টি)', 'Select Report (16)')}</label>
           <select
             value={kind}
             onChange={(e) => setKind(e.target.value as ReportKind)}
@@ -318,10 +545,12 @@ export const ReportsView: React.FC = () => {
 
       {/* Printable Official Report Container */}
       <div className="print-container rounded-xl border border-[var(--border-subtle)] bg-white dark:bg-[#0E1B2E] p-6 space-y-5">
-        <div className="border-b-2 border-[#064E3B] pb-3 flex flex-wrap items-end justify-between gap-2">
+        <div className={`border-b-2 ${headerBorderClass} pb-3 flex flex-wrap items-end justify-between gap-2`}>
           <div>
-            <h2 className="text-lg font-bold text-[#0B1729] dark:text-white">{COMPANY_INFO.companyName}</h2>
-            <p className="text-sm font-semibold text-[#064E3B] dark:text-[#D4AF37]">{lang === 'bn' ? reportDef.bn : reportDef.en}</p>
+            <h2 className="text-lg font-bold text-[#0B1729] dark:text-white">{headerCompanyName}</h2>
+            <p className={`text-sm font-semibold ${headerTitleColor}`}>
+              {headerCompanyCode} · {lang === 'bn' ? reportDef.bn : reportDef.en}
+            </p>
           </div>
           <div className="text-right text-xs text-slate-500 font-mono">
             <div>{dateFrom} → {dateTo}</div>
@@ -345,7 +574,20 @@ export const ReportsView: React.FC = () => {
                 rows.map((r, i) => (
                   <tr key={i}>
                     {columns.map((c) => (
-                      <td key={c} className="px-3 py-2 tabular-nums whitespace-nowrap">{String(r[c] ?? '')}</td>
+                      <td
+                        key={c}
+                        className={`px-3 py-2 tabular-nums whitespace-nowrap ${
+                          c === 'Company'
+                            ? String(r[c]).includes('Seaquant')
+                              ? 'text-sky-700 dark:text-sky-400 font-semibold'
+                              : String(r[c]).includes('San Marine')
+                                ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                                : ''
+                            : ''
+                        }`}
+                      >
+                        {String(r[c] ?? '')}
+                      </td>
                     ))}
                   </tr>
                 ))

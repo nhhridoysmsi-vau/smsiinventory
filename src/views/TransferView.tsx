@@ -2,15 +2,33 @@ import React, { useMemo, useState } from 'react';
 import { ArrowLeftRight } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useERP } from '../context/ERPContext';
-import { MasterType, TxType } from '../types/erp';
+import { CompanyId, MasterType, TxType } from '../types/erp';
 import { canPerform, tr } from '../i18n/translations';
-import { buildBalanceId, formatQty, getDhakaNow, makeSafeId, unscaleQty } from '../utils/units';
+import {
+  buildBalanceId,
+  formatQty,
+  getCompanyMeta,
+  getDhakaNow,
+  makeSafeId,
+  normalizeCompanyId,
+  unscaleQty,
+} from '../utils/units';
 import { postStockTransfer } from '../services/inventoryEngine';
 import { getFriendlyBnError } from '../lib/firebase';
+import { CompanyPicker } from '../components/CompanyPicker';
 
 export const TransferView: React.FC = () => {
   const { profile } = useAuth();
-  const { lang, items, masterData, stockBalances, transactions, showToast } = useERP();
+  const {
+    lang,
+    activeCompany,
+    entryDefaultCompany,
+    items,
+    masterData,
+    stockBalances,
+    transactions,
+    showToast,
+  } = useERP();
   const canPost = canPerform(profile?.role, 'staff');
 
   const locations = useMemo(
@@ -26,6 +44,7 @@ export const TransferView: React.FC = () => {
 
   const now = getDhakaNow();
   const [txId, setTxId] = useState(() => makeSafeId('trf'));
+  const [companyId, setCompanyId] = useState<CompanyId>(entryDefaultCompany);
   const [date, setDate] = useState(now.date);
   const [time, setTime] = useState(now.time);
   const [itemId, setItemId] = useState('');
@@ -36,13 +55,26 @@ export const TransferView: React.FC = () => {
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
 
+  React.useEffect(() => {
+    if (activeCompany === 'smsi' || activeCompany === 'seaquant') {
+      setCompanyId(activeCompany);
+    }
+  }, [activeCompany]);
+
   const selectedItem = activeItems.find((i) => i.id === itemId);
-  const srcAvail = selectedItem ? balMap.get(buildBalanceId(selectedItem.id, sourceId)) || 0 : 0;
-  const dstAvail = selectedItem ? balMap.get(buildBalanceId(selectedItem.id, destId)) || 0 : 0;
+  const srcAvail = selectedItem ? balMap.get(buildBalanceId(selectedItem.id, sourceId, companyId)) || 0 : 0;
+  const dstAvail = selectedItem ? balMap.get(buildBalanceId(selectedItem.id, destId, companyId)) || 0 : 0;
 
   const history = useMemo(
-    () => transactions.filter((t) => t.type === TxType.TRANSFER).slice(0, 40),
-    [transactions]
+    () =>
+      transactions
+        .filter(
+          (t) =>
+            t.type === TxType.TRANSFER &&
+            (activeCompany === 'all' || normalizeCompanyId(t.companyId) === activeCompany)
+        )
+        .slice(0, 40),
+    [transactions, activeCompany]
   );
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -58,6 +90,7 @@ export const TransferView: React.FC = () => {
       await postStockTransfer({
         user: profile,
         txId,
+        companyId,
         date,
         time,
         item: selectedItem,
@@ -95,6 +128,15 @@ export const TransferView: React.FC = () => {
               {tr(lang, 'গুদাম / লোকেশন স্টক ট্রান্সফার', 'Atomic Stock Transfer')}
             </h2>
           </div>
+
+          <CompanyPicker
+            value={companyId}
+            onChange={setCompanyId}
+            lang={lang}
+            compact
+            labelBn="কোন কোম্পানির স্টক ট্রান্সফার করছেন? *"
+            labelEn="Transferring stock for which company? *"
+          />
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
             <div className="sm:col-span-2 lg:col-span-1">
@@ -175,6 +217,7 @@ export const TransferView: React.FC = () => {
             <thead className="bg-slate-50 dark:bg-slate-900/60 text-xs text-slate-500">
               <tr>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'তারিখ', 'Date')}</th>
+                <th className="px-4 py-3 text-left font-medium">{tr(lang, 'কোম্পানি', 'Company')}</th>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'আইটেম', 'Item')}</th>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'উৎস → গন্তব্য', 'From → To')}</th>
                 <th className="px-4 py-3 text-right font-medium">{tr(lang, 'পরিমাণ', 'Qty')}</th>
@@ -182,18 +225,24 @@ export const TransferView: React.FC = () => {
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
               {history.length === 0 ? (
-                <tr><td colSpan={4} className="p-8 text-center text-xs text-slate-500">{tr(lang, 'কোনো ট্রান্সফার নেই।', 'No transfers yet.')}</td></tr>
+                <tr><td colSpan={5} className="p-8 text-center text-xs text-slate-500">{tr(lang, 'কোনো ট্রান্সফার নেই।', 'No transfers yet.')}</td></tr>
               ) : (
-                history.map((t) => (
-                  <tr key={t.id}>
-                    <td className="px-4 py-3 text-xs tabular-nums">{t.date}</td>
-                    <td className="px-4 py-3 font-medium">{t.itemName}</td>
-                    <td className="px-4 py-3 text-xs">{t.sourceLocationName} → {t.destLocationName}</td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold">
-                      {formatQty(t.qtyScaled, t.unit, lang)}
-                    </td>
-                  </tr>
-                ))
+                history.map((t) => {
+                  const co = getCompanyMeta(t.companyId);
+                  return (
+                    <tr key={t.id}>
+                      <td className="px-4 py-3 text-xs tabular-nums">{t.date}</td>
+                      <td className={`px-4 py-3 text-xs font-semibold whitespace-nowrap ${co.textClass}`}>
+                        {lang === 'bn' ? co.shortNameBn : co.shortName}
+                      </td>
+                      <td className="px-4 py-3 font-medium">{t.itemName}</td>
+                      <td className="px-4 py-3 text-xs">{t.sourceLocationName} → {t.destLocationName}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold">
+                        {formatQty(t.qtyScaled, t.unit, lang)}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

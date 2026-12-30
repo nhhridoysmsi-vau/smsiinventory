@@ -10,7 +10,7 @@ import {
   StockVerification,
   AuditLogEntry,
 } from '../types/erp';
-import { getDhakaNow, unscaleMoney, unscaleQty } from '../utils/units';
+import { getCompanyMeta, getDhakaNow, unscaleMoney, unscaleQty } from '../utils/units';
 
 export function exportRowsToXLSX(
   sheetName: string,
@@ -90,7 +90,7 @@ export function buildFullBackupPayload(params: {
   return {
     schemaVersion: BACKUP_SCHEMA_VERSION,
     appVersion: APP_VERSION,
-    company: 'SAN MARINE SURVEY & INSPECTION',
+    company: 'San Marine Survey & Inspection / Seaquant Marine Services',
     exportedAt: new Date().toISOString(),
     exportedBy: params.exportedBy,
     counts: {
@@ -118,6 +118,7 @@ export function mapTransactionRowsForExport(txs: InventoryTransaction[]) {
   return txs.map((t) => ({
     Date: t.date,
     Time: t.time || '',
+    Company: getCompanyMeta(t.companyId).name,
     TxNumber: t.txNumber,
     Type: t.type,
     InvoiceOrChallan: t.invoiceNo || t.challanNo || '',
@@ -161,11 +162,12 @@ export function parseUploadedExcel(file: File): Promise<Record<string, unknown>[
 
 export function buildWhatsAppSummary(params: {
   title: string;
+  companyName?: string;
   dateRange: string;
   highlights: string[];
 }): string {
   return [
-    `*SAN MARINE SURVEY & INSPECTION*`,
+    `*${params.companyName || 'SAN MARINE & SEAQUANT MARINE'}*`,
     `*SMSI INVENTORY PRO*`,
     `━━━━━━━━━━━━━━━━━━`,
     `📊 *${params.title}*`,

@@ -29,11 +29,12 @@ import {
   WifiOff,
   RefreshCw,
   Plus,
+  Building2,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useERP } from '../context/ERPContext';
 import { COMPANY_INFO, NAV_LABELS, ROLE_LABELS, canPerform, tr } from '../i18n/translations';
-import { APP_VERSION, NavRoute, ThemeMode } from '../types/erp';
+import { APP_VERSION, COMPANIES, CompanyFilter, NavRoute, ThemeMode } from '../types/erp';
 import { PWAInstallButton } from './PWAInstallButton';
 import { useOnlineStatus, useSWUpdate } from '../hooks/usePWA';
 
@@ -76,6 +77,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     setLang,
     theme,
     setTheme,
+    activeCompany,
+    setActiveCompany,
     notifications,
     verifications,
     correctionRequests,
@@ -318,7 +321,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             </button>
             <div className="min-w-0 flex items-center gap-2 text-sm">
               <span className="hidden md:inline text-slate-500 dark:text-slate-400 font-medium whitespace-nowrap">
-                {COMPANY_INFO.companyName}
+                {activeCompany === 'all'
+                  ? COMPANY_INFO.groupName
+                  : COMPANIES[activeCompany].name}
               </span>
               <span className="hidden md:inline text-slate-300 dark:text-slate-600" aria-hidden="true">/</span>
               <h1 className="text-base font-bold text-slate-900 dark:text-white truncate leading-tight whitespace-nowrap">
@@ -432,6 +437,73 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             </div>
           </div>
         )}
+
+        {/* Global Two-Company Context Bar */}
+        <div className="no-print border-b border-[var(--border-subtle)] bg-slate-50/90 dark:bg-[#0B1729]/90 px-4 lg:px-7 py-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+            <Building2 className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+            <span className="font-medium hidden sm:inline">
+              {tr(lang, 'হিসাব দেখছেন:', 'Viewing Company:')}
+            </span>
+            <span
+              className={`font-semibold truncate max-w-[200px] sm:max-w-none ${
+                activeCompany === 'smsi'
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : activeCompany === 'seaquant'
+                    ? 'text-sky-700 dark:text-sky-400'
+                    : 'text-slate-900 dark:text-white'
+              }`}
+            >
+              {activeCompany === 'all'
+                ? tr(lang, 'উভয় কোম্পানি (একসাথে)', 'All Companies Combined')
+                : COMPANIES[activeCompany].name}
+            </span>
+          </div>
+
+          <div
+            role="tablist"
+            aria-label={tr(lang, 'কোম্পানি পরিবর্তন', 'Switch Company')}
+            className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-white dark:bg-[#0E1B2E] p-0.5 text-xs"
+          >
+            {(
+              [
+                {
+                  id: 'all' as CompanyFilter,
+                  label: tr(lang, 'সব', 'All'),
+                  activeCls: 'bg-[#081220] text-[#D4AF37]',
+                },
+                {
+                  id: 'smsi' as CompanyFilter,
+                  label: tr(lang, 'স্যান মেরিন', 'San Marine'),
+                  activeCls: 'bg-[#064E3B] text-white',
+                },
+                {
+                  id: 'seaquant' as CompanyFilter,
+                  label: tr(lang, 'সিকোয়ান্ট', 'Seaquant'),
+                  activeCls: 'bg-[#0C4A6E] text-white',
+                },
+              ] as const
+            ).map((opt) => {
+              const active = activeCompany === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setActiveCompany(opt.id)}
+                  className={`px-3 py-1 rounded-md font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                    active
+                      ? opt.activeCls
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
 
         {/* Viewport Content */}
         <main className="flex-1 p-4 lg:p-7 pb-24 lg:pb-10 max-w-[1600px] w-full mx-auto animate-erp-in">

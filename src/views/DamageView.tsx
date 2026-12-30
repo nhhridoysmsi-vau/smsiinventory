@@ -2,11 +2,20 @@ import React, { useMemo, useState } from 'react';
 import { AlertOctagon } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useERP } from '../context/ERPContext';
-import { MasterType, TxType } from '../types/erp';
+import { CompanyId, MasterType, TxType } from '../types/erp';
 import { canPerform, tr, TX_TYPE_LABELS } from '../i18n/translations';
-import { buildBalanceId, formatQty, getDhakaNow, makeSafeId, unscaleQty } from '../utils/units';
+import {
+  buildBalanceId,
+  formatQty,
+  getCompanyMeta,
+  getDhakaNow,
+  makeSafeId,
+  normalizeCompanyId,
+  unscaleQty,
+} from '../utils/units';
 import { postLossOrDamage } from '../services/inventoryEngine';
 import { getFriendlyBnError } from '../lib/firebase';
+import { CompanyPicker } from '../components/CompanyPicker';
 
 const LOSS_TYPES: Array<TxType.DAMAGE | TxType.LOST | TxType.UNUSABLE | TxType.CONSUMED | TxType.WRITE_OFF> = [
   TxType.DAMAGE,
@@ -18,7 +27,16 @@ const LOSS_TYPES: Array<TxType.DAMAGE | TxType.LOST | TxType.UNUSABLE | TxType.C
 
 export const DamageView: React.FC = () => {
   const { profile } = useAuth();
-  const { lang, items, masterData, stockBalances, transactions, showToast } = useERP();
+  const {
+    lang,
+    activeCompany,
+    entryDefaultCompany,
+    items,
+    masterData,
+    stockBalances,
+    transactions,
+    showToast,
+  } = useERP();
   const canPost = canPerform(profile?.role, 'staff');
 
   const locations = useMemo(
@@ -34,6 +52,7 @@ export const DamageView: React.FC = () => {
 
   const now = getDhakaNow();
   const [txId, setTxId] = useState(() => makeSafeId('dmg'));
+  const [companyId, setCompanyId] = useState<CompanyId>(entryDefaultCompany);
   const [type, setType] = useState<TxType.DAMAGE | TxType.LOST | TxType.UNUSABLE | TxType.CONSUMED | TxType.WRITE_OFF>(TxType.DAMAGE);
   const [itemId, setItemId] = useState('');
   const [locationId, setLocationId] = useState(locations[0]?.id || 'wh_main');
@@ -45,16 +64,23 @@ export const DamageView: React.FC = () => {
   const [filterType, setFilterType] = useState<string>('all');
   const [busy, setBusy] = useState(false);
 
+  React.useEffect(() => {
+    if (activeCompany === 'smsi' || activeCompany === 'seaquant') {
+      setCompanyId(activeCompany);
+    }
+  }, [activeCompany]);
+
   const selectedItem = activeItems.find((i) => i.id === itemId);
-  const avail = selectedItem ? balMap.get(buildBalanceId(selectedItem.id, locationId)) || 0 : 0;
+  const avail = selectedItem ? balMap.get(buildBalanceId(selectedItem.id, locationId, companyId)) || 0 : 0;
 
   const history = useMemo(() => {
     return transactions.filter((t) => {
       if (!LOSS_TYPES.includes(t.type as typeof LOSS_TYPES[number])) return false;
       if (filterType !== 'all' && t.type !== filterType) return false;
+      if (activeCompany !== 'all' && normalizeCompanyId(t.companyId) !== activeCompany) return false;
       return true;
     });
-  }, [transactions, filterType]);
+  }, [transactions, filterType, activeCompany]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -65,6 +91,7 @@ export const DamageView: React.FC = () => {
       await postLossOrDamage({
         user: profile,
         txId,
+        companyId,
         date,
         time: now.time,
         type,
@@ -102,6 +129,15 @@ export const DamageView: React.FC = () => {
               {tr(lang, 'ক্ষতিগ্রস্ত / হারানো / ব্যবহৃত মালামাল রেকর্ড', 'Damage / Lost / Consumed Record')}
             </h2>
           </div>
+
+          <CompanyPicker
+            value={companyId}
+            onChange={setCompanyId}
+            lang={lang}
+            compact
+            labelBn="কোন কোম্পানির মালামাল? *"
+            labelEn="Which company? *"
+          />
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
             <div>
@@ -183,6 +219,7 @@ export const DamageView: React.FC = () => {
             <thead className="bg-slate-50 dark:bg-slate-900/60 text-xs text-slate-500">
               <tr>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'তারিখ', 'Date')}</th>
+                <th className="px-4 py-3 text-left font-medium">{tr(lang, 'কোম্পানি', 'Company')}</th>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'ধরন', 'Type')}</th>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'আইটেম', 'Item')}</th>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'কারণ', 'Reason')}</th>
@@ -191,19 +228,25 @@ export const DamageView: React.FC = () => {
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
               {history.length === 0 ? (
-                <tr><td colSpan={5} className="p-8 text-center text-xs text-slate-500">{tr(lang, 'কোনো রেকর্ড নেই।', 'No entries yet.')}</td></tr>
+                <tr><td colSpan={6} className="p-8 text-center text-xs text-slate-500">{tr(lang, 'কোনো রেকর্ড নেই।', 'No entries yet.')}</td></tr>
               ) : (
-                history.map((t) => (
-                  <tr key={t.id}>
-                    <td className="px-4 py-3 text-xs tabular-nums">{t.date}</td>
-                    <td className="px-4 py-3 text-xs font-medium">{TX_TYPE_LABELS[t.type][lang]}</td>
-                    <td className="px-4 py-3 font-medium">{t.itemName}</td>
-                    <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-400">{t.purpose || '—'}</td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold text-rose-600 dark:text-rose-400">
-                      {formatQty(t.qtyScaled, t.unit, lang)}
-                    </td>
-                  </tr>
-                ))
+                history.map((t) => {
+                  const co = getCompanyMeta(t.companyId);
+                  return (
+                    <tr key={t.id}>
+                      <td className="px-4 py-3 text-xs tabular-nums">{t.date}</td>
+                      <td className={`px-4 py-3 text-xs font-semibold whitespace-nowrap ${co.textClass}`}>
+                        {lang === 'bn' ? co.shortNameBn : co.shortName}
+                      </td>
+                      <td className="px-4 py-3 text-xs font-medium">{TX_TYPE_LABELS[t.type][lang]}</td>
+                      <td className="px-4 py-3 font-medium">{t.itemName}</td>
+                      <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-400">{t.purpose || '—'}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold text-rose-600 dark:text-rose-400">
+                        {formatQty(t.qtyScaled, t.unit, lang)}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

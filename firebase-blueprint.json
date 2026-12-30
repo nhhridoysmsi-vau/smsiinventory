@@ -95,6 +95,8 @@
       "description": "Authoritative per-item per-location balance in scaled integer units (qty * 10000).",
       "type": "object",
       "properties": {
+        "companyId": { "type": "string", "enum": ["smsi", "seaquant"] },
+        "companyName": { "type": "string", "maxLength": 160 },
         "itemId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "itemCode": { "type": "string", "maxLength": 64 },
         "itemName": { "type": "string", "maxLength": 160 },
@@ -114,6 +116,8 @@
       "type": "object",
       "properties": {
         "txNumber": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "companyId": { "type": "string", "enum": ["smsi", "seaquant"] },
+        "companyName": { "type": "string", "maxLength": 160 },
         "type": { "type": "string", "enum": ["opening", "purchase", "issue", "return", "transfer", "damage", "lost", "unusable", "consumed", "write_off", "adjustment", "reversal"] },
         "date": { "type": "string", "maxLength": 20 },
         "time": { "type": "string", "maxLength": 20 },
@@ -131,6 +135,8 @@
       "description": "Physical stock count record requiring admin approval prior to adjustment.",
       "type": "object",
       "properties": {
+        "companyId": { "type": "string", "enum": ["smsi", "seaquant"] },
+        "companyName": { "type": "string", "maxLength": 160 },
         "date": { "type": "string", "maxLength": 20 },
         "itemId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "locationId": { "type": "string", "minLength": 1, "maxLength": 128 },

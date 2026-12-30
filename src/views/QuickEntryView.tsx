@@ -13,18 +13,21 @@ import {
 import { db, getFriendlyBnError } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useERP } from '../context/ERPContext';
-import { InventoryItem, MasterType, TxStatus, TxType } from '../types/erp';
+import { CompanyId, InventoryItem, MasterType, TxStatus, TxType } from '../types/erp';
 import { canPerform, tr } from '../i18n/translations';
 import {
   formatBDTPlain,
   formatQty,
+  getCompanyMeta,
   getDhakaNow,
   makeSafeId,
   makeTxNumber,
+  normalizeCompanyId,
   resolveLocationId,
   validateUnitDecimal,
 } from '../utils/units';
 import { postIssueBatch, postPurchaseBatch } from '../services/inventoryEngine';
+import { CompanyPicker } from '../components/CompanyPicker';
 
 type SimpleMode = 'buy' | 'issue' | 'return';
 
@@ -43,6 +46,8 @@ export const QuickEntryView: React.FC = () => {
   const { profile } = useAuth();
   const {
     lang,
+    activeCompany,
+    entryDefaultCompany,
     items,
     units,
     masterData,
@@ -132,7 +137,14 @@ export const QuickEntryView: React.FC = () => {
     knownLocations.find((l) => l.id === stickyPrefs.lastLocationId) || knownLocations[0];
 
   const [mode, setMode] = useState<SimpleMode>('buy');
+  const [companyId, setCompanyId] = useState<CompanyId>(entryDefaultCompany);
   const [busy, setBusy] = useState(false);
+
+  React.useEffect(() => {
+    if (activeCompany === 'smsi' || activeCompany === 'seaquant') {
+      setCompanyId(activeCompany);
+    }
+  }, [activeCompany]);
 
   // Buy state (all place/supplier fields freely typed!)
   const [buyItemText, setBuyItemText] = useState('');
@@ -173,12 +185,15 @@ export const QuickEntryView: React.FC = () => {
   const issueItemStockMap = useMemo(() => {
     const map = new Map<string, number>();
     for (const b of stockBalances) {
-      if (b.locationId === issueLocationId) {
+      if (
+        normalizeCompanyId(b.companyId) === companyId &&
+        b.locationId === issueLocationId
+      ) {
         map.set(b.itemId, b.usableScaled || 0);
       }
     }
     return map;
-  }, [stockBalances, issueLocationId]);
+  }, [stockBalances, issueLocationId, companyId]);
 
   const selectedIssueItem = useMemo(
     () => activeItems.find((i) => i.id === issueItemId) || null,
@@ -196,9 +211,10 @@ export const QuickEntryView: React.FC = () => {
           t.type === TxType.ISSUE &&
           t.status !== TxStatus.REVERSED &&
           t.isReturnable &&
-          (t.returnedQtyScaled || 0) < t.qtyScaled
+          (t.returnedQtyScaled || 0) < t.qtyScaled &&
+          (activeCompany === 'all' || normalizeCompanyId(t.companyId) === activeCompany)
       ),
-    [transactions]
+    [transactions, activeCompany]
   );
 
   const buySuggestions = useMemo(() => {
@@ -316,9 +332,11 @@ export const QuickEntryView: React.FC = () => {
       }
 
       const now = getDhakaNow();
+      const co = getCompanyMeta(companyId);
       await postPurchaseBatch({
         user: profile,
         txGroupId: makeSafeId('pur'),
+        companyId,
         date: now.date,
         time: now.time,
         supplierName: buySupplier.trim() || tr(lang, 'সাধারণ দোকান', 'General Supplier'),
@@ -340,14 +358,15 @@ export const QuickEntryView: React.FC = () => {
       updateStickyPrefs({
         lastLocationId: resolvedLocId,
         lastSupplierName: buySupplier.trim(),
+        lastCompanyId: companyId,
       });
 
       showToast(
         'success',
         tr(
           lang,
-          `${targetItem.nameBn || targetItem.name} (${qtyNum} ${chosenUnit}) — "${typedLocationName}" এ যোগ হয়েছে!`,
-          `Added ${qtyNum} ${chosenUnit} of ${targetItem.name} to "${typedLocationName}"!`
+          `[${co.shortNameBn}] ${targetItem.nameBn || targetItem.name} (${qtyNum} ${chosenUnit}) — "${typedLocationName}" এ যোগ হয়েছে!`,
+          `[${co.shortName}] Added ${qtyNum} ${chosenUnit} of ${targetItem.name} to "${typedLocationName}"!`
         )
       );
       setBuyItemText('');
@@ -373,12 +392,14 @@ export const QuickEntryView: React.FC = () => {
     }
 
     const fromLoc = knownLocations.find((l) => l.id === issueLocationId);
+    const co = getCompanyMeta(companyId);
     const now = getDhakaNow();
     setBusy(true);
     try {
       await postIssueBatch({
         user: profile,
         txGroupId: makeSafeId('iss'),
+        companyId,
         date: now.date,
         time: now.time,
         challanNo: makeTxNumber('CH'),
@@ -397,13 +418,13 @@ export const QuickEntryView: React.FC = () => {
         ],
       });
 
-      updateStickyPrefs({ lastLocationId: issueLocationId });
+      updateStickyPrefs({ lastLocationId: issueLocationId, lastCompanyId: companyId });
       showToast(
         'success',
         tr(
           lang,
-          `${selectedIssueItem.nameBn || selectedIssueItem.name} (${qtyNum} ${selectedIssueItem.baseUnitCode}) ইস্যু হয়েছে!`,
-          `Issued ${qtyNum} ${selectedIssueItem.baseUnitCode} of ${selectedIssueItem.name}!`
+          `[${co.shortNameBn}] ${selectedIssueItem.nameBn || selectedIssueItem.name} (${qtyNum} ${selectedIssueItem.baseUnitCode}) ইস্যু হয়েছে!`,
+          `[${co.shortName}] Issued ${qtyNum} ${selectedIssueItem.baseUnitCode} of ${selectedIssueItem.name}!`
         )
       );
       setIssueItemId('');
@@ -490,6 +511,14 @@ export const QuickEntryView: React.FC = () => {
       {/* Mode 1: Ultra-Simple Buy / Stock-In */}
       {mode === 'buy' && (
         <form onSubmit={(e) => void handleQuickBuySubmit(e)} className="erp-card rounded-2xl p-5 sm:p-7 space-y-5">
+          <CompanyPicker
+            value={companyId}
+            onChange={setCompanyId}
+            lang={lang}
+            labelBn="কোন কোম্পানির জন্য কিনছেন? *"
+            labelEn="Buying for which company? *"
+          />
+
           {/* Step 1: Item */}
           <div className="space-y-2">
             <label className="block text-sm font-bold text-slate-900 dark:text-white">
@@ -712,6 +741,14 @@ export const QuickEntryView: React.FC = () => {
       {/* Mode 2: Ultra-Simple Issue / Stock-Out (Freely Typed Recipient & Place!) */}
       {mode === 'issue' && (
         <form onSubmit={(e) => void handleQuickIssueSubmit(e)} className="erp-card rounded-2xl p-5 sm:p-7 space-y-5">
+          <CompanyPicker
+            value={companyId}
+            onChange={setCompanyId}
+            lang={lang}
+            labelBn="কোন কোম্পানির স্টক থেকে দিচ্ছেন? *"
+            labelEn="Issuing from which company? *"
+          />
+
           <div className="space-y-1.5">
             <label className="block text-sm font-bold text-slate-900 dark:text-white">
               {tr(lang, '১. কোন মাল দিচ্ছেন? *', '1. Select Item *')}
@@ -879,6 +916,12 @@ export const QuickEntryView: React.FC = () => {
                         {t.itemName}
                       </div>
                       <div className="text-xs text-slate-500 truncate">
+                        <span className={getCompanyMeta(t.companyId).textClass}>
+                          {lang === 'bn'
+                            ? getCompanyMeta(t.companyId).shortNameBn
+                            : getCompanyMeta(t.companyId).shortName}
+                        </span>
+                        {' · '}
                         {t.recipientName || t.vesselName || '—'} · {t.date}
                       </div>
                     </div>

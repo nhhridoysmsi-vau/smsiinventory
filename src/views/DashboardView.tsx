@@ -1,8 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
   Boxes,
-  AlertTriangle,
-  PackageX,
   ShoppingCart,
   ArrowUpRight,
   RotateCcw,
@@ -24,6 +22,9 @@ import {
   Layers,
   Anchor,
   SlidersHorizontal,
+  Building2,
+  HelpCircle,
+  MapPin,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -39,19 +40,32 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useERP } from '../context/ERPContext';
 import { canPerform, ROLE_LABELS, tr, TX_TYPE_LABELS } from '../i18n/translations';
-import { InventoryItem, MasterType, TxStatus, TxType } from '../types/erp';
+import {
+  COMPANIES,
+  COMPANY_LIST,
+  InventoryItem,
+  InventoryTransaction,
+  MasterType,
+  TxStatus,
+  TxType,
+} from '../types/erp';
 import {
   formatBDT,
   formatBDTPlain,
   formatNumber,
   formatQty,
+  getCompanyMeta,
   getDhakaNow,
+  normalizeCompanyId,
   scaleMoney,
   unscaleMoney,
   unscaleQty,
 } from '../utils/units';
 import { seedInitialStarterData } from '../services/inventoryEngine';
 import { getFriendlyBnError } from '../lib/firebase';
+import { DashboardDrillDownModal, DrillDownKind } from '../components/DashboardDrillDownModal';
+import { DashboardGuideModal } from '../components/DashboardGuideModal';
+import { PrintChallanModal } from '../components/PrintChallanModal';
 
 const WAREHOUSE_IMG = '/src/assets/images/smsi_marine_warehouse_1797755417625.jpg';
 
@@ -61,13 +75,23 @@ interface AggregatedItemStock {
   usable: number;
   damaged: number;
   outstanding: number;
-  locations: { locationId: string; locationName: string; usable: number; damaged: number; outstanding: number }[];
+  companies: Set<string>;
+  locations: {
+    locationId: string;
+    locationName: string;
+    companyId: string;
+    usable: number;
+    damaged: number;
+    outstanding: number;
+  }[];
 }
 
 export const DashboardView: React.FC = () => {
   const { profile } = useAuth();
   const {
     lang,
+    activeCompany,
+    setActiveCompany,
     items,
     units,
     masterData,
@@ -85,6 +109,12 @@ export const DashboardView: React.FC = () => {
   const [locationFilter, setLocationFilter] = useState<string>('all');
   const [showAllRows, setShowAllRows] = useState(false);
   const [selectedItem, setSelectedItem] = useState<InventoryItem | null>(null);
+  const [drillDown, setDrillDown] = useState<DrillDownKind | null>(null);
+  const [showGuide, setShowGuide] = useState(false);
+  const [printChallan, setPrintChallan] = useState<{
+    challanNo: string;
+    txs: InventoryTransaction[];
+  } | null>(null);
 
   const dhakaNow = getDhakaNow();
   const today = dhakaNow.date;
@@ -99,8 +129,25 @@ export const DashboardView: React.FC = () => {
     [masterData]
   );
 
-  // Latest posted purchase unit price per item (base unit rate in scaled money)
-  const latestRateMap = useMemo(() => {
+  // Filtered by global activeCompany
+  const scopedBalances = useMemo(
+    () =>
+      activeCompany === 'all'
+        ? stockBalances
+        : stockBalances.filter((b) => normalizeCompanyId(b.companyId) === activeCompany),
+    [stockBalances, activeCompany]
+  );
+
+  const scopedTransactions = useMemo(
+    () =>
+      activeCompany === 'all'
+        ? transactions
+        : transactions.filter((t) => normalizeCompanyId(t.companyId) === activeCompany),
+    [transactions, activeCompany]
+  );
+
+  // Latest posted purchase unit price per item (global fallback + scoped preference)
+  const latestRateGlobalMap = useMemo(() => {
     const map = new Map<string, { rateScaled: number; date: string }>();
     for (const t of transactions) {
       if (
@@ -117,21 +164,92 @@ export const DashboardView: React.FC = () => {
     return map;
   }, [transactions]);
 
-  // Item-wise aggregated stock + per-warehouse breakdown (strictly keeping each item's own base unit)
+  const latestRateMap = useMemo(() => {
+    const map = new Map<string, { rateScaled: number; date: string }>();
+    for (const t of scopedTransactions) {
+      if (
+        (t.type === TxType.PURCHASE || t.type === TxType.OPENING) &&
+        t.status !== TxStatus.REVERSED &&
+        (t.unitPriceScaled || 0) > 0
+      ) {
+        const existing = map.get(t.itemId);
+        if (!existing || t.date >= existing.date) {
+          map.set(t.itemId, { rateScaled: t.unitPriceScaled || 0, date: t.date });
+        }
+      }
+    }
+    // Fallback to global latest rate if item has no purchase in filtered company yet
+    for (const [k, v] of latestRateGlobalMap.entries()) {
+      if (!map.has(k)) map.set(k, v);
+    }
+    return map;
+  }, [scopedTransactions, latestRateGlobalMap]);
+
+  // Two-Company Side-by-Side Comparison (always computed across ALL data)
+  const companyComparison = useMemo(() => {
+    return COMPANY_LIST.map((co) => {
+      const cBals = stockBalances.filter((b) => normalizeCompanyId(b.companyId) === co.id);
+      const cTxs = transactions.filter((t) => normalizeCompanyId(t.companyId) === co.id);
+
+      let estStockValueBDT = 0;
+      const stockedItemIds = new Set<string>();
+      let damagedCount = 0;
+      for (const b of cBals) {
+        const u = Math.max(0, b.usableScaled || 0);
+        if (u > 0) stockedItemIds.add(b.itemId);
+        if ((b.damagedBucketScaled || 0) > 0) damagedCount++;
+        const r = latestRateGlobalMap.get(b.itemId);
+        if (r && u > 0) estStockValueBDT += unscaleQty(u) * unscaleMoney(r.rateScaled);
+      }
+
+      let totalBoughtScaled = 0;
+      let issueCount = 0;
+      let pendingReturns = 0;
+      for (const t of cTxs) {
+        if (t.status === TxStatus.REVERSED) continue;
+        if (t.type === TxType.PURCHASE) totalBoughtScaled += t.totalAmountScaled || 0;
+        if (t.type === TxType.ISSUE) {
+          issueCount++;
+          if (t.isReturnable && (t.returnedQtyScaled || 0) < t.qtyScaled) pendingReturns++;
+        }
+      }
+
+      return {
+        co,
+        estStockValueScaled: scaleMoney(estStockValueBDT),
+        totalBoughtScaled,
+        issueCount,
+        pendingReturns,
+        damagedCount,
+        stockedItemsCount: stockedItemIds.size,
+      };
+    });
+  }, [stockBalances, transactions, latestRateGlobalMap]);
+
+  // Item-wise aggregated stock + per-warehouse/company breakdown
   const itemStockMap = useMemo(() => {
     const map = new Map<string, AggregatedItemStock>();
-    for (const b of stockBalances) {
-      const prev = map.get(b.itemId) || { usable: 0, damaged: 0, outstanding: 0, locations: [] };
+    for (const b of scopedBalances) {
+      const prev = map.get(b.itemId) || {
+        usable: 0,
+        damaged: 0,
+        outstanding: 0,
+        companies: new Set<string>(),
+        locations: [],
+      };
       const usable = b.usableScaled || 0;
       const damaged = b.damagedBucketScaled || 0;
       const outstanding = b.outstandingReturnableScaled || 0;
+      const cid = normalizeCompanyId(b.companyId);
       prev.usable += usable;
       prev.damaged += damaged;
       prev.outstanding += outstanding;
       if (usable !== 0 || damaged !== 0 || outstanding !== 0) {
+        prev.companies.add(cid);
         prev.locations.push({
           locationId: b.locationId,
           locationName: b.locationName || b.locationId,
+          companyId: cid,
           usable,
           damaged,
           outstanding,
@@ -140,9 +258,9 @@ export const DashboardView: React.FC = () => {
       map.set(b.itemId, prev);
     }
     return map;
-  }, [stockBalances]);
+  }, [scopedBalances]);
 
-  // Derived item valuation, alerts, and unit summaries (strictly separated by unit)
+  // Headline & valuation metrics
   const {
     lowStockItems,
     outOfStockItems,
@@ -160,7 +278,13 @@ export const DashboardView: React.FC = () => {
     const cMap = new Map<string, { name: string; count: number; valueBDT: number }>();
 
     for (const item of activeItems) {
-      const s = itemStockMap.get(item.id) || { usable: 0, damaged: 0, outstanding: 0, locations: [] };
+      const s = itemStockMap.get(item.id) || {
+        usable: 0,
+        damaged: 0,
+        outstanding: 0,
+        companies: new Set<string>(),
+        locations: [],
+      };
       const isOut = s.usable <= 0;
       const isLow = !isOut && Boolean(item.reorderLevelScaled && s.usable <= item.reorderLevelScaled);
 
@@ -200,9 +324,76 @@ export const DashboardView: React.FC = () => {
     };
   }, [activeItems, itemStockMap, latestRateMap, lang]);
 
+  // Whole-App headline stats
+  const headlineStats = useMemo(() => {
+    let totalBoughtScaled = 0;
+    let totalPaidScaled = 0;
+    let totalDueScaled = 0;
+    let purchaseCount = 0;
+    let issueCount = 0;
+    let returnCount = 0;
+    let todayPurchases = 0;
+    let todayIssues = 0;
+    let todayReturns = 0;
+    let monthSpendScaled = 0;
+
+    const challanSet = new Set<string>();
+    const recipientSet = new Set<string>();
+
+    for (const t of scopedTransactions) {
+      if (t.status === TxStatus.REVERSED) continue;
+      if (t.date === today) {
+        if (t.type === TxType.PURCHASE) todayPurchases++;
+        if (t.type === TxType.ISSUE) todayIssues++;
+        if (t.type === TxType.RETURN) todayReturns++;
+      }
+      if (t.type === TxType.PURCHASE) {
+        purchaseCount++;
+        const amt = t.totalAmountScaled || 0;
+        totalBoughtScaled += amt;
+        if (t.date.startsWith(currentMonth)) monthSpendScaled += amt;
+        if (t.paymentStatus === 'paid' || !t.paymentStatus) totalPaidScaled += amt;
+        else totalDueScaled += amt;
+      } else if (t.type === TxType.ISSUE) {
+        issueCount++;
+        challanSet.add(t.challanNo || t.txNumber);
+        const rec = (t.recipientName || t.vesselName || t.ghatName || '').trim().toLowerCase();
+        if (rec) recipientSet.add(rec);
+      } else if (t.type === TxType.RETURN) {
+        returnCount++;
+      }
+    }
+
+    const activeLocationsSet = new Set<string>();
+    for (const b of scopedBalances) {
+      if ((b.usableScaled || 0) > 0 || (b.damagedBucketScaled || 0) > 0) {
+        activeLocationsSet.add(b.locationId || b.locationName);
+      }
+    }
+
+    return {
+      totalBoughtScaled,
+      totalPaidScaled,
+      totalDueScaled,
+      purchaseCount,
+      issueCount,
+      challanCount: challanSet.size,
+      returnCount,
+      recipientCount: recipientSet.size,
+      activeLocationsCount: activeLocationsSet.size,
+      todayPurchases,
+      todayIssues,
+      todayReturns,
+      monthSpendScaled,
+    };
+  }, [scopedTransactions, scopedBalances, today, currentMonth]);
+
   // Warehouse summary counts
   const warehouseSummary = useMemo(() => {
-    const map = new Map<string, { id: string; name: string; stockedItemCount: number; damagedItemCount: number; units: Set<string> }>();
+    const map = new Map<
+      string,
+      { id: string; name: string; stockedItemCount: number; damagedItemCount: number; units: Set<string> }
+    >();
     for (const w of warehouses) {
       map.set(w.id, {
         id: w.id,
@@ -212,7 +403,7 @@ export const DashboardView: React.FC = () => {
         units: new Set(),
       });
     }
-    for (const b of stockBalances) {
+    for (const b of scopedBalances) {
       const existing = map.get(b.locationId) || {
         id: b.locationId,
         name: b.locationName || b.locationId,
@@ -230,21 +421,36 @@ export const DashboardView: React.FC = () => {
       map.set(b.locationId, existing);
     }
     return Array.from(map.values()).sort((a, b) => b.stockedItemCount - a.stockedItemCount);
-  }, [warehouses, stockBalances]);
+  }, [warehouses, scopedBalances]);
 
   // Filtered Stock Explorer rows
   const filteredStockRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return activeItems
       .map((item) => {
-        const agg = itemStockMap.get(item.id) || { usable: 0, damaged: 0, outstanding: 0, locations: [] };
+        const agg = itemStockMap.get(item.id) || {
+          usable: 0,
+          damaged: 0,
+          outstanding: 0,
+          companies: new Set<string>(),
+          locations: [],
+        };
         const locSlice =
           locationFilter === 'all'
             ? agg
             : {
-                usable: agg.locations.find((l) => l.locationId === locationFilter)?.usable || 0,
-                damaged: agg.locations.find((l) => l.locationId === locationFilter)?.damaged || 0,
-                outstanding: agg.locations.find((l) => l.locationId === locationFilter)?.outstanding || 0,
+                usable: agg.locations
+                  .filter((l) => l.locationId === locationFilter)
+                  .reduce((s, l) => s + l.usable, 0),
+                damaged: agg.locations
+                  .filter((l) => l.locationId === locationFilter)
+                  .reduce((s, l) => s + l.damaged, 0),
+                outstanding: agg.locations
+                  .filter((l) => l.locationId === locationFilter)
+                  .reduce((s, l) => s + l.outstanding, 0),
+                companies: new Set(
+                  agg.locations.filter((l) => l.locationId === locationFilter).map((l) => l.companyId)
+                ),
                 locations: agg.locations.filter((l) => l.locationId === locationFilter),
               };
         const isOut = locSlice.usable <= 0;
@@ -269,7 +475,6 @@ export const DashboardView: React.FC = () => {
         return true;
       })
       .sort((a, b) => {
-        // Prioritize out/low stock items slightly, otherwise alphabetical
         const scoreA = a.isOut ? 2 : a.isLow ? 1 : 0;
         const scoreB = b.isOut ? 2 : b.isLow ? 1 : 0;
         if (scoreA !== scoreB) return scoreB - scoreA;
@@ -279,31 +484,9 @@ export const DashboardView: React.FC = () => {
 
   const displayedStockRows = showAllRows ? filteredStockRows : filteredStockRows.slice(0, 15);
 
-  const todayStats = useMemo(() => {
-    let purchases = 0;
-    let issues = 0;
-    let returns = 0;
-    let monthSpendScaled = 0;
-    let monthIssueCount = 0;
-
-    for (const t of transactions) {
-      if (t.status === TxStatus.REVERSED) continue;
-      if (t.date === today) {
-        if (t.type === TxType.PURCHASE) purchases++;
-        if (t.type === TxType.ISSUE) issues++;
-        if (t.type === TxType.RETURN) returns++;
-      }
-      if (t.date.startsWith(currentMonth)) {
-        if (t.type === TxType.PURCHASE) monthSpendScaled += t.totalAmountScaled || 0;
-        if (t.type === TxType.ISSUE) monthIssueCount++;
-      }
-    }
-    return { purchases, issues, returns, monthSpendScaled, monthIssueCount };
-  }, [transactions, today, currentMonth]);
-
   const overdueReturns = useMemo(
     () =>
-      transactions.filter(
+      scopedTransactions.filter(
         (t) =>
           t.type === TxType.ISSUE &&
           t.status !== TxStatus.REVERSED &&
@@ -312,24 +495,24 @@ export const DashboardView: React.FC = () => {
           t.expectedReturnDate &&
           t.expectedReturnDate < today
       ),
-    [transactions, today]
+    [scopedTransactions, today]
   );
 
   const outstandingIssues = useMemo(
     () =>
-      transactions.filter(
+      scopedTransactions.filter(
         (t) =>
           t.type === TxType.ISSUE &&
           t.status !== TxStatus.REVERSED &&
           t.isReturnable &&
           (t.returnedQtyScaled || 0) < t.qtyScaled
       ),
-    [transactions]
+    [scopedTransactions]
   );
 
   const monthlyExpenseChart = useMemo(() => {
     const map = new Map<string, number>();
-    for (const t of transactions) {
+    for (const t of scopedTransactions) {
       if (t.type === TxType.PURCHASE && t.status !== TxStatus.REVERSED) {
         const ym = t.date.slice(0, 7);
         map.set(ym, (map.get(ym) || 0) + unscaleMoney(t.totalAmountScaled));
@@ -339,11 +522,11 @@ export const DashboardView: React.FC = () => {
       .sort(([a], [b]) => a.localeCompare(b))
       .slice(-6)
       .map(([month, amount]) => ({ month, amount: Math.round(amount) }));
-  }, [transactions]);
+  }, [scopedTransactions]);
 
   const vesselStats = useMemo(() => {
     const m = new Map<string, number>();
-    for (const t of transactions) {
+    for (const t of scopedTransactions) {
       if (t.type === TxType.ISSUE && t.status !== TxStatus.REVERSED && t.vesselName) {
         m.set(t.vesselName, (m.get(t.vesselName) || 0) + 1);
       }
@@ -352,11 +535,11 @@ export const DashboardView: React.FC = () => {
       .map(([name, count]) => ({ name, count }))
       .sort((a, b) => b.count - a.count)
       .slice(0, 6);
-  }, [transactions]);
+  }, [scopedTransactions]);
 
   const supplierExpenses = useMemo(() => {
     const m = new Map<string, number>();
-    for (const t of transactions) {
+    for (const t of scopedTransactions) {
       if (t.type === TxType.PURCHASE && t.status !== TxStatus.REVERSED && t.supplierName) {
         m.set(t.supplierName, (m.get(t.supplierName) || 0) + unscaleMoney(t.totalAmountScaled));
       }
@@ -365,14 +548,14 @@ export const DashboardView: React.FC = () => {
       .map(([name, amount]) => ({ name, amount: Math.round(amount) }))
       .sort((a, b) => b.amount - a.amount)
       .slice(0, 6);
-  }, [transactions]);
+  }, [scopedTransactions]);
 
   const selectedItemTx = useMemo(() => {
     if (!selectedItem) return [];
-    return transactions
+    return scopedTransactions
       .filter((t) => t.itemId === selectedItem.id && t.status !== TxStatus.REVERSED)
       .slice(0, 6);
-  }, [selectedItem, transactions]);
+  }, [selectedItem, scopedTransactions]);
 
   const handleSeedStarter = async () => {
     if (!profile) return;
@@ -412,20 +595,44 @@ export const DashboardView: React.FC = () => {
     return tr(lang, 'শুভ সন্ধ্যা', 'Good evening');
   }, [dhakaNow.time, lang]);
 
+  const heroGradient =
+    activeCompany === 'seaquant'
+      ? 'from-[#081220]/96 via-[#0C4A6E]/88 to-[#0369A1]/74'
+      : activeCompany === 'smsi'
+        ? 'from-[#081220]/96 via-[#081220]/84 to-[#064E3B]/78'
+        : 'from-[#081220]/96 via-[#081220]/86 to-[#064E3B]/72';
+
+  const heroCompanyLabel =
+    activeCompany === 'all'
+      ? 'SAN MARINE & SEAQUANT MARINE'
+      : COMPANIES[activeCompany].name.toUpperCase();
+
+  const heroAccentColor = activeCompany === 'seaquant' ? 'text-[#38BDF8]' : 'text-[#D4AF37]';
+  const chartColorHex = activeCompany === 'seaquant' ? '#0C4A6E' : '#064E3B';
+  const barColorHex = activeCompany === 'seaquant' ? '#0284C7' : '#0F766E';
   const maxCategoryCount = Math.max(1, ...categoryGroups.map((c) => c.count));
+
+  const renderCompanyInline = (cid?: string) => {
+    const co = getCompanyMeta(cid);
+    return (
+      <span className={`font-semibold ${co.textClass}`}>
+        {lang === 'bn' ? co.shortNameBn : co.shortName}
+      </span>
+    );
+  };
 
   return (
     <div className="space-y-6">
-      {/* 1. Executive Personalized Command Hero */}
+      {/* 1. Executive Company-Aware Hero */}
       <section className="relative overflow-hidden rounded-2xl border border-[#1E324D]/70 bg-[#081220] text-white shadow-[var(--shadow-card)]">
         <img
           src={WAREHOUSE_IMG}
-          alt="SAN MARINE Survey & Inspection Warehouse"
+          alt="Marine Survey & Inspection Warehouse"
           referrerPolicy="no-referrer"
           className="absolute inset-0 h-full w-full object-cover opacity-25"
         />
         <div
-          className="absolute inset-0 bg-gradient-to-r from-[#081220]/96 via-[#081220]/84 to-[#064E3B]/72"
+          className={`absolute inset-0 bg-gradient-to-r ${heroGradient}`}
           aria-hidden="true"
         />
         <div className="relative z-10 p-6 lg:p-8 flex flex-col xl:flex-row xl:items-center justify-between gap-6">
@@ -443,8 +650,8 @@ export const DashboardView: React.FC = () => {
               </div>
             )}
             <div className="min-w-0 space-y-1.5">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#D4AF37] font-medium">
-                <span>SAN MARINE SURVEY &amp; INSPECTION</span>
+              <div className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-semibold ${heroAccentColor}`}>
+                <span>{heroCompanyLabel}</span>
                 <span aria-hidden="true" className="text-slate-500">·</span>
                 <span className="text-slate-300 tabular-nums">{today}</span>
               </div>
@@ -459,12 +666,6 @@ export const DashboardView: React.FC = () => {
                   <>
                     <span aria-hidden="true" className="text-slate-500">·</span>
                     <span>{profile.designation}</span>
-                  </>
-                )}
-                {profile?.employeeId && (
-                  <>
-                    <span aria-hidden="true" className="text-slate-500">·</span>
-                    <span className="font-mono">ID: {profile.employeeId}</span>
                   </>
                 )}
                 <span aria-hidden="true" className="text-slate-500">·</span>
@@ -489,7 +690,7 @@ export const DashboardView: React.FC = () => {
                   onClick={() => setActiveRoute('purchase')}
                   className="px-4 py-2.5 rounded-lg bg-white/10 hover:bg-white/16 border border-white/20 text-sm font-semibold text-white transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  {tr(lang, '+ বিস্তারিত ক্রয়', '+ Full Purchase')}
+                  {tr(lang, '+ ক্রয়', '+ Purchase')}
                 </button>
                 <button
                   type="button"
@@ -502,17 +703,25 @@ export const DashboardView: React.FC = () => {
             )}
             <button
               type="button"
+              onClick={() => setShowGuide(true)}
+              className="px-3.5 py-2.5 rounded-lg bg-white/8 hover:bg-white/16 border border-white/20 text-sm font-medium text-slate-100 transition-colors cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <HelpCircle className="h-4 w-4 text-[#D4AF37]" />
+              {tr(lang, 'সহজ গাইড', 'Guide')}
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveRoute('qr_center')}
-              className="px-3.5 py-2.5 rounded-lg bg-white/8 hover:bg-white/14 border border-white/15 text-sm font-medium text-slate-100 transition-colors cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="px-3 py-2.5 rounded-lg bg-white/8 hover:bg-white/14 border border-white/15 text-sm font-medium text-slate-100 transition-colors cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
             >
               <QrCode className="h-4 w-4 text-emerald-300" />
-              {tr(lang, 'QR', 'QR')}
+              QR
             </button>
           </div>
         </div>
       </section>
 
-      {/* One-Time Initial Unit & Store Setup Callout */}
+      {/* One-Time Initial Setup Callout */}
       {needsSetup && (
         <div className="erp-card rounded-xl border-amber-300/80 dark:border-amber-700/70 bg-amber-50/90 dark:bg-amber-900/20 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
@@ -522,7 +731,7 @@ export const DashboardView: React.FC = () => {
             <p className="text-xs text-amber-800 dark:text-amber-300 max-w-2xl">
               {tr(
                 lang,
-                'KG, G, PCS, LTR, M, Box, Packet সহ ১৬টি পরিমাপ ইউনিট, প্রধান গুদাম এবং প্রাথমিক ক্যাটাগরি এক ক্লিকে তৈরি করে নিন—এরপরই যেকোনো ইউনিটে মালামাল ক্রয়-ইস্যু করতে পারবেন।',
+                'KG, G, PCS, LTR, M, Box, Packet সহ ১৬টি পরিমাপ ইউনিট, প্রধান গুদাম এবং প্রাথমিক ক্যাটাগরি এক ক্লিকে তৈরি করে নিন।',
                 'Create 16 standard measurement units (KG, PCS, LTR, M, Box, Packet, etc.), starter warehouses, and categories in one click.'
               )}
             </p>
@@ -540,174 +749,259 @@ export const DashboardView: React.FC = () => {
         </div>
       )}
 
-      {/* 2. Primary 4-Column Executive KPI Strip */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <button
-          type="button"
-          onClick={() => setActiveRoute('master_data')}
-          className="erp-card rounded-xl p-5 text-left hover:border-[#064E3B]/50 dark:hover:border-emerald-500/40 transition-colors cursor-pointer group"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              {tr(lang, 'সক্রিয় আইটেম সংখ্যা', 'Active Inventory Items')}
-            </span>
-            <Boxes className="h-4 w-4 text-[#064E3B] dark:text-emerald-400 shrink-0" />
-          </div>
-          <div className="mt-2.5 text-2xl lg:text-3xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-            {formatNumber(activeItems.length, lang, 0)}
-          </div>
-          <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
-            <span className="truncate">
-              {tr(
-                lang,
-                `${unitGroups.length || units.length} ইউনিট · ${categoryGroups.length} ক্যাটাগরি`,
-                `${unitGroups.length || units.length} units · ${categoryGroups.length} categories`
-              )}
-            </span>
-            <ChevronRight className="h-3.5 w-3.5 opacity-50 group-hover:translate-x-0.5 transition-transform shrink-0" />
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveRoute('reports')}
-          className="erp-card rounded-xl p-5 text-left hover:border-[#0F766E]/50 dark:hover:border-teal-400/40 transition-colors cursor-pointer group"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              {tr(lang, 'আনুমানিক মোট স্টক মূল্য', 'Est. Live Stock Valuation')}
-            </span>
-            <Banknote className="h-4 w-4 text-[#0F766E] dark:text-teal-400 shrink-0" />
-          </div>
-          <div className="mt-2.5 text-2xl lg:text-3xl font-bold font-mono tabular-nums text-slate-900 dark:text-white truncate">
-            {formatBDT(estimatedStockValueScaled, lang)}
-          </div>
-          <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
-            <span className="truncate tabular-nums">
-              {tr(lang, `এ মাসের ক্রয়: `, `This month: `)}
-              {formatBDT(todayStats.monthSpendScaled, lang)}
-            </span>
-            <ChevronRight className="h-3.5 w-3.5 opacity-50 group-hover:translate-x-0.5 transition-transform shrink-0" />
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setStatusFilter(outOfStockItems.length > 0 ? 'out' : 'low')}
-          className="erp-card rounded-xl p-5 text-left hover:border-amber-500/50 transition-colors cursor-pointer group"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              {tr(lang, 'লো-স্টক / স্টক শেষ', 'Low / Out of Stock')}
-            </span>
-            <AlertTriangle
-              className={`h-4 w-4 shrink-0 ${
-                lowStockItems.length + outOfStockItems.length > 0
-                  ? 'text-amber-600 dark:text-amber-400'
-                  : 'text-slate-400'
-              }`}
-            />
-          </div>
-          <div className="mt-2.5 text-2xl lg:text-3xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-            {formatNumber(lowStockItems.length, lang, 0)}
-            <span className="text-slate-300 dark:text-slate-600 mx-1.5">/</span>
-            <span className={outOfStockItems.length > 0 ? 'text-rose-600 dark:text-rose-400' : ''}>
-              {formatNumber(outOfStockItems.length, lang, 0)}
-            </span>
-          </div>
-          <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
-            <span className="truncate">
-              {tr(lang, `${totalDamagedCount}টি ক্ষতিগ্রস্ত আইটেম`, `${totalDamagedCount} damaged items`)}
-            </span>
-            <ChevronRight className="h-3.5 w-3.5 opacity-50 group-hover:translate-x-0.5 transition-transform shrink-0" />
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveRoute('return')}
-          className="erp-card rounded-xl p-5 text-left hover:border-sky-500/50 transition-colors cursor-pointer group"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              {tr(lang, 'ফেরত পাওনা মালামাল', 'Returnable Due Items')}
-            </span>
-            <RotateCcw
-              className={`h-4 w-4 shrink-0 ${
-                overdueReturns.length > 0
-                  ? 'text-rose-600 dark:text-rose-400'
-                  : outstandingIssues.length > 0
-                    ? 'text-sky-600 dark:text-sky-400'
-                    : 'text-slate-400'
-              }`}
-            />
-          </div>
-          <div className="mt-2.5 text-2xl lg:text-3xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-            {formatNumber(outstandingIssues.length, lang, 0)}
-          </div>
-          <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
-            <span className={overdueReturns.length > 0 ? 'text-rose-600 dark:text-rose-400 font-medium truncate' : 'truncate'}>
-              {overdueReturns.length > 0
-                ? tr(lang, `${overdueReturns.length}টি সময় পেরিয়ে গেছে`, `${overdueReturns.length} overdue`)
-                : tr(lang, 'ফেরত আসার অপেক্ষায়', 'Waiting for return')}
-            </span>
-            <ChevronRight className="h-3.5 w-3.5 opacity-50 group-hover:translate-x-0.5 transition-transform shrink-0" />
-          </div>
-        </button>
-      </section>
-
-      {/* 3. Today's Pulse Strip */}
-      <section className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        {[
-          {
-            label: tr(lang, 'আজকের ক্রয়', "Today's Purchases"),
-            value: todayStats.purchases,
-            icon: ShoppingCart,
-            color: 'text-[#064E3B] dark:text-emerald-400',
-            route: 'purchase' as const,
-          },
-          {
-            label: tr(lang, 'আজকের ইস্যু', "Today's Issues"),
-            value: todayStats.issues,
-            icon: ArrowUpRight,
-            color: 'text-[#0F766E] dark:text-teal-400',
-            route: 'issue' as const,
-          },
-          {
-            label: tr(lang, 'আজকের রিটার্ন', "Today's Returns"),
-            value: todayStats.returns,
-            icon: RotateCcw,
-            color: 'text-sky-600 dark:text-sky-400',
-            route: 'return' as const,
-          },
-          {
-            label: tr(lang, 'ক্ষতিগ্রস্ত আইটেম', 'Damaged Items'),
-            value: totalDamagedCount,
-            icon: PackageX,
-            color: 'text-rose-600 dark:text-rose-400',
-            route: 'damage' as const,
-          },
-        ].map((stat) => {
-          const Icon = stat.icon;
+      {/* 2. Two-Company Comparison Strip (click to switch company) */}
+      <section className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {companyComparison.map((c) => {
+          const isSelected = activeCompany === c.co.id;
           return (
             <button
-              key={stat.label}
+              key={c.co.id}
               type="button"
-              onClick={() => setActiveRoute(stat.route)}
-              className="erp-card flex items-center justify-between gap-3 rounded-xl px-4 py-3.5 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+              onClick={() => setActiveCompany(isSelected ? 'all' : c.co.id)}
+              className={`erp-card rounded-xl p-5 text-left transition-all cursor-pointer ${
+                isSelected
+                  ? c.co.id === 'seaquant'
+                    ? 'border-[#0C4A6E] ring-1 ring-[#0C4A6E]/30 bg-sky-50/50 dark:bg-sky-950/25'
+                    : 'border-[#064E3B] ring-1 ring-[#064E3B]/30 bg-emerald-50/50 dark:bg-emerald-950/25'
+                  : 'hover:border-slate-300 dark:hover:border-slate-600'
+              }`}
             >
-              <div className="min-w-0">
-                <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                  {stat.label}
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className={`text-sm font-bold flex items-center gap-2 ${c.co.textClass}`}>
+                    <Building2 className="h-4 w-4 shrink-0" />
+                    <span className="truncate">{c.co.name}</span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    {c.co.code} · {isSelected ? tr(lang, 'এই কোম্পানির হিসাব দেখাচ্ছে (বন্ধ করতে ক্লিক করুন)', 'Showing this company only (click to show all)') : tr(lang, 'শুধু এই কোম্পানি দেখতে ক্লিক করুন', 'Click to filter by this company')}
+                  </div>
                 </div>
-                <div className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                  {formatNumber(stat.value, lang, 0)}
+                <span className="font-mono text-xs font-bold text-slate-400 shrink-0">{c.co.code}</span>
+              </div>
+
+              <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                <div>
+                  <div className="text-slate-500 dark:text-slate-400">{tr(lang, 'বর্তমান স্টক মূল্য', 'Live Stock Value')}</div>
+                  <div className="mt-0.5 font-mono tabular-nums font-bold text-slate-900 dark:text-white">
+                    {formatBDT(c.estStockValueScaled, lang)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 dark:text-slate-400">{tr(lang, 'মোট কেনা', 'Total Bought')}</div>
+                  <div className="mt-0.5 font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
+                    {formatBDT(c.totalBoughtScaled, lang)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 dark:text-slate-400">{tr(lang, 'ইস্যু / বকেয়া', 'Issues / Due')}</div>
+                  <div className="mt-0.5 font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
+                    {formatNumber(c.issueCount, lang, 0)}{' '}
+                    <span className="text-slate-400">/</span>{' '}
+                    <span className={c.pendingReturns > 0 ? 'text-amber-600 dark:text-amber-400' : ''}>
+                      {formatNumber(c.pendingReturns, lang, 0)}
+                    </span>
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 dark:text-slate-400">{tr(lang, 'মজুদ / নষ্ট', 'Stocked / Dmg')}</div>
+                  <div className="mt-0.5 font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
+                    {formatNumber(c.stockedItemsCount, lang, 0)}{' '}
+                    <span className="text-slate-400">/</span>{' '}
+                    <span className={c.damagedCount > 0 ? 'text-rose-600 dark:text-rose-400' : ''}>
+                      {formatNumber(c.damagedCount, lang, 0)}
+                    </span>
+                  </div>
                 </div>
               </div>
-              <Icon className={`h-4 w-4 shrink-0 ${stat.color}`} />
             </button>
           );
         })}
+      </section>
+
+      {/* 3. Whole-App Picture — 6 Clickable Headline Cards (Open Full Drill-Down Modals!) */}
+      <section className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+            {tr(lang, 'পুরো অ্যাপের একনজর চিত্র — যেকোনো শিরোনামে ক্লিক করে ভেতরের সব বিস্তারিত দেখুন', 'Whole-App Snapshot — Click any headline for full details')}
+          </h3>
+          {activeCompany !== 'all' && (
+            <button
+              type="button"
+              onClick={() => setActiveCompany('all')}
+              className="text-xs font-semibold text-[#064E3B] dark:text-[#D4AF37] hover:underline cursor-pointer"
+            >
+              {tr(lang, 'উভয় কোম্পানি দেখান', 'Show Both Companies')}
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {/* 1. Purchases */}
+          <button
+            type="button"
+            onClick={() => setDrillDown('purchases')}
+            className="erp-card rounded-xl p-5 text-left hover:border-[#064E3B]/60 dark:hover:border-emerald-500/50 transition-colors cursor-pointer group"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                {tr(lang, 'মোট কেনা (স্টক-ইন)', 'Total Purchases (In)')}
+              </span>
+              <ShoppingCart className="h-4 w-4 text-[#064E3B] dark:text-emerald-400 shrink-0" />
+            </div>
+            <div className="mt-2.5 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white truncate">
+              {formatBDT(headlineStats.totalBoughtScaled, lang)}
+            </div>
+            <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
+              <span className="truncate tabular-nums">
+                {formatNumber(headlineStats.purchaseCount, lang, 0)} {tr(lang, 'এন্ট্রি', 'entries')}
+                {headlineStats.totalDueScaled > 0
+                  ? ` · ${tr(lang, 'বাকি:', 'Due:')} ${formatBDT(headlineStats.totalDueScaled, lang)}`
+                  : ` · ${tr(lang, 'আজ:', 'Today:')} ${formatNumber(headlineStats.todayPurchases, lang, 0)}`}
+              </span>
+              <ChevronRight className="h-4 w-4 opacity-50 group-hover:translate-x-0.5 transition-transform shrink-0" />
+            </div>
+          </button>
+
+          {/* 2. Issues */}
+          <button
+            type="button"
+            onClick={() => setDrillDown('issues')}
+            className="erp-card rounded-xl p-5 text-left hover:border-[#0F766E]/60 dark:hover:border-teal-400/50 transition-colors cursor-pointer group"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                {tr(lang, 'মোট দেওয়া (ইস্যু)', 'Total Issued (Out)')}
+              </span>
+              <ArrowUpRight className="h-4 w-4 text-[#0F766E] dark:text-teal-400 shrink-0" />
+            </div>
+            <div className="mt-2.5 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+              {formatNumber(headlineStats.challanCount, lang, 0)}{' '}
+              <span className="text-sm font-sans font-medium text-slate-500">
+                {tr(lang, 'চালান', 'challans')}
+              </span>
+            </div>
+            <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
+              <span className="truncate tabular-nums">
+                {formatNumber(headlineStats.issueCount, lang, 0)} {tr(lang, 'টি আইটেম লাইন', 'lines')} ·{' '}
+                {tr(lang, 'আজ:', 'Today:')} {formatNumber(headlineStats.todayIssues, lang, 0)}
+              </span>
+              <ChevronRight className="h-4 w-4 opacity-50 group-hover:translate-x-0.5 transition-transform shrink-0" />
+            </div>
+          </button>
+
+          {/* 3. Returns & Due */}
+          <button
+            type="button"
+            onClick={() => setDrillDown('returns')}
+            className="erp-card rounded-xl p-5 text-left hover:border-amber-500/60 transition-colors cursor-pointer group"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                {tr(lang, 'ফেরত ও বকেয়া', 'Returns & Pending Due')}
+              </span>
+              <RotateCcw
+                className={`h-4 w-4 shrink-0 ${
+                  overdueReturns.length > 0
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-amber-600 dark:text-amber-400'
+                }`}
+              />
+            </div>
+            <div className="mt-2.5 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+              {formatNumber(outstandingIssues.length, lang, 0)}{' '}
+              <span className="text-sm font-sans font-medium text-slate-500">
+                {tr(lang, 'টি বাকি', 'pending')}
+              </span>
+            </div>
+            <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
+              <span className={`truncate ${overdueReturns.length > 0 ? 'text-rose-600 dark:text-rose-400 font-semibold' : ''}`}>
+                {overdueReturns.length > 0
+                  ? tr(lang, `${overdueReturns.length}টি মেয়াদোত্তীর্ণ · সম্পন্ন ${headlineStats.returnCount}`, `${overdueReturns.length} overdue · ${headlineStats.returnCount} returned`)
+                  : tr(lang, `সম্পন্ন রিটার্ন: ${headlineStats.returnCount}টি`, `${headlineStats.returnCount} completed returns`)}
+              </span>
+              <ChevronRight className="h-4 w-4 opacity-50 group-hover:translate-x-0.5 transition-transform shrink-0" />
+            </div>
+          </button>
+
+          {/* 4. Live Stock & Value */}
+          <button
+            type="button"
+            onClick={() => setDrillDown('stock')}
+            className="erp-card rounded-xl p-5 text-left hover:border-teal-500/60 transition-colors cursor-pointer group"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                {tr(lang, 'বর্তমান স্টক ও মূল্য', 'Live Stock & Value')}
+              </span>
+              <Banknote className="h-4 w-4 text-[#0F766E] dark:text-teal-400 shrink-0" />
+            </div>
+            <div className="mt-2.5 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white truncate">
+              {formatBDT(estimatedStockValueScaled, lang)}
+            </div>
+            <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
+              <span className="truncate tabular-nums">
+                {tr(
+                  lang,
+                  `লো: ${lowStockItems.length} · শেষ: ${outOfStockItems.length} · নষ্ট: ${totalDamagedCount}`,
+                  `Low: ${lowStockItems.length} · Out: ${outOfStockItems.length} · Dmg: ${totalDamagedCount}`
+                )}
+              </span>
+              <ChevronRight className="h-4 w-4 opacity-50 group-hover:translate-x-0.5 transition-transform shrink-0" />
+            </div>
+          </button>
+
+          {/* 5. Locations */}
+          <button
+            type="button"
+            onClick={() => setDrillDown('locations')}
+            className="erp-card rounded-xl p-5 text-left hover:border-emerald-600/60 transition-colors cursor-pointer group"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                {tr(lang, 'কোথায় স্টক আছে (গুদাম/জায়গা)', 'Stock Places / Stores')}
+              </span>
+              <MapPin className="h-4 w-4 text-[#064E3B] dark:text-emerald-400 shrink-0" />
+            </div>
+            <div className="mt-2.5 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+              {formatNumber(headlineStats.activeLocationsCount, lang, 0)}{' '}
+              <span className="text-sm font-sans font-medium text-slate-500">
+                {tr(lang, 'টি জায়গা', 'places')}
+              </span>
+            </div>
+            <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
+              <span className="truncate">
+                {tr(lang, 'প্রতিটি গুদামে কোন কোম্পানির কত মাল দেখুন', 'Inspect stock per store & company')}
+              </span>
+              <ChevronRight className="h-4 w-4 opacity-50 group-hover:translate-x-0.5 transition-transform shrink-0" />
+            </div>
+          </button>
+
+          {/* 6. Recipients & Vessels */}
+          <button
+            type="button"
+            onClick={() => setDrillDown('recipients')}
+            className="erp-card rounded-xl p-5 text-left hover:border-sky-600/60 transition-colors cursor-pointer group"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                {tr(lang, 'কার কাছে মাল গেছে (গ্রহীতা/ভেসেল)', 'Recipients & Vessels')}
+              </span>
+              <Users className="h-4 w-4 text-sky-700 dark:text-sky-400 shrink-0" />
+            </div>
+            <div className="mt-2.5 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+              {formatNumber(headlineStats.recipientCount, lang, 0)}{' '}
+              <span className="text-sm font-sans font-medium text-slate-500">
+                {tr(lang, 'জন / ভেসেল', 'recipients')}
+              </span>
+            </div>
+            <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
+              <span className="truncate">
+                {tr(lang, 'ব্যক্তি, ভেসেল ও ঘাট-ভিত্তিক চালান ও বকেয়া', 'Ledger by person, vessel, or ghat')}
+              </span>
+              <ChevronRight className="h-4 w-4 opacity-50 group-hover:translate-x-0.5 transition-transform shrink-0" />
+            </div>
+          </button>
+        </div>
       </section>
 
       {/* 4. Unit-Wise Stock Summary (KG / PCS / LTR strictly separated!) */}
@@ -723,7 +1017,7 @@ export const DashboardView: React.FC = () => {
                 {tr(
                   lang,
                   'কেজি, পিস, লিটার ও অন্যান্য ইউনিট কখনোই একসাথে যোগ করা হয় না — যেকোনো ইউনিটে ক্লিক করে নিচে ফিল্টার করুন',
-                  'KG, PCS, LTR and other units are never mixed — click any unit to filter the live table below'
+                  'KG, PCS, LTR and other units are never mixed — click any unit to filter below'
                 )}
               </p>
             </div>
@@ -790,7 +1084,7 @@ export const DashboardView: React.FC = () => {
         </section>
       )}
 
-      {/* 5. Complete Live Stock Inventory Explorer (Full Details Right on Dashboard!) */}
+      {/* 5. Complete Live Stock Inventory Explorer */}
       <section className="erp-card rounded-2xl overflow-hidden">
         <div className="p-5 border-b border-[var(--border-subtle)] space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -801,8 +1095,8 @@ export const DashboardView: React.FC = () => {
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 {tr(
                   lang,
-                  `মোট ${filteredStockRows.length}টি আইটেম · যেকোনো সারিতে ক্লিক করলে গুদাম-ভিত্তিক বিস্তারিত ও লেনদেন ইতিহাস দেখা যাবে`,
-                  `Showing ${filteredStockRows.length} item(s) · Click any row for warehouse breakdown & recent history`
+                  `মোট ${filteredStockRows.length}টি আইটেম · যেকোনো সারিতে ক্লিক করলে কোম্পানি ও গুদাম-ভিত্তিক বিস্তারিত দেখা যাবে`,
+                  `Showing ${filteredStockRows.length} item(s) · Click any row for company & store breakdown`
                 )}
               </p>
             </div>
@@ -840,7 +1134,6 @@ export const DashboardView: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {/* Segmented interactive status filter */}
               <div className="flex items-center gap-1 p-1 bg-[var(--surface-muted)] rounded-lg overflow-x-auto max-w-full">
                 {(
                   [
@@ -905,13 +1198,6 @@ export const DashboardView: React.FC = () => {
             <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
               {tr(lang, 'এখনও কোনো আইটেম যুক্ত করা হয়নি।', 'No inventory items have been added yet.')}
             </p>
-            <p className="text-xs text-slate-500 max-w-md mx-auto">
-              {tr(
-                lang,
-                'প্রথমে মাস্টার ডাটা থেকে কেজি (KG), পিস (PCS) বা লিটার (LTR) ইউনিটসহ আইটেম যোগ করুন, তারপর ক্রয় এন্ট্রি করুন।',
-                'Start by adding your items with KG, PCS, or LTR base units in Master Data, then post your purchases.'
-              )}
-            </p>
             {canPerform(profile?.role, 'admin') && (
               <button
                 type="button"
@@ -947,7 +1233,7 @@ export const DashboardView: React.FC = () => {
                 <thead className="bg-[var(--surface-muted)]/70 text-xs text-slate-500 dark:text-slate-400 border-b border-[var(--border-subtle)]">
                   <tr>
                     <th className="px-5 py-3 text-left font-semibold">{tr(lang, 'আইটেম ও SKU', 'Item & SKU')}</th>
-                    <th className="px-4 py-3 text-left font-semibold">{tr(lang, 'ক্যাটাগরি ও গুদাম', 'Category & Stores')}</th>
+                    <th className="px-4 py-3 text-left font-semibold">{tr(lang, 'কোম্পানি ও গুদাম', 'Company & Stores')}</th>
                     <th className="px-4 py-3 text-right font-semibold">{tr(lang, 'ব্যবহারযোগ্য স্টক', 'Usable Stock')}</th>
                     <th className="px-4 py-3 text-right font-semibold">{tr(lang, 'বকেয়া / ক্ষতিগ্রস্ত', 'Due / Damaged')}</th>
                     <th className="px-4 py-3 text-right font-semibold">{tr(lang, 'দর ও আনুমানিক মূল্য', 'Rate & Est. Value')}</th>
@@ -971,19 +1257,23 @@ export const DashboardView: React.FC = () => {
                           <span className="font-mono font-medium text-[#0F766E] dark:text-teal-400">
                             {item.baseUnitCode}
                           </span>
-                          {item.nameBn && item.name !== item.nameBn && (
+                          {item.categoryName && (
                             <>
                               <span aria-hidden="true">·</span>
-                              <span className="truncate max-w-[160px]">{item.name}</span>
+                              <span className="truncate max-w-[140px]">{item.categoryName}</span>
                             </>
                           )}
                         </div>
                       </td>
                       <td className="px-4 py-3.5 text-xs">
-                        <div className="font-medium text-slate-700 dark:text-slate-300">
-                          {item.categoryName || '—'}
-                        </div>
-                        <div className="text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-1">
+                        {locSlice.companies.size > 0 && (
+                          <div className="flex flex-wrap items-center gap-x-2 mb-0.5">
+                            {Array.from(locSlice.companies).map((cid) => (
+                              <span key={cid}>{renderCompanyInline(cid)}</span>
+                            ))}
+                          </div>
+                        )}
+                        <div className="text-slate-500 dark:text-slate-400 line-clamp-1">
                           {locSlice.locations.length > 0
                             ? locSlice.locations
                                 .map(
@@ -1141,7 +1431,7 @@ export const DashboardView: React.FC = () => {
         </section>
       )}
 
-      {/* 7. Analytics Grid: Monthly Trend + Supplier Spend + Category Breakdown */}
+      {/* 7. Analytics Grid */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-5 erp-card rounded-2xl p-5">
           <div className="flex items-center justify-between mb-1">
@@ -1163,9 +1453,9 @@ export const DashboardView: React.FC = () => {
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={monthlyExpenseChart}>
                   <defs>
-                    <linearGradient id="smsiEmeraldGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#064E3B" stopOpacity={0.38} />
-                      <stop offset="95%" stopColor="#064E3B" stopOpacity={0.02} />
+                    <linearGradient id="smsiDynamicGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor={chartColorHex} stopOpacity={0.38} />
+                      <stop offset="95%" stopColor={chartColorHex} stopOpacity={0.02} />
                     </linearGradient>
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" strokeOpacity={0.18} />
@@ -1184,9 +1474,9 @@ export const DashboardView: React.FC = () => {
                   <Area
                     type="monotone"
                     dataKey="amount"
-                    stroke="#064E3B"
+                    stroke={chartColorHex}
                     strokeWidth={2.5}
-                    fill="url(#smsiEmeraldGrad)"
+                    fill="url(#smsiDynamicGrad)"
                   />
                 </AreaChart>
               </ResponsiveContainer>
@@ -1222,7 +1512,7 @@ export const DashboardView: React.FC = () => {
                       fontSize: '12px',
                     }}
                   />
-                  <Bar dataKey="amount" fill="#0F766E" radius={[0, 5, 5, 0]} />
+                  <Bar dataKey="amount" fill={barColorHex} radius={[0, 5, 5, 0]} />
                 </BarChart>
               </ResponsiveContainer>
             </div>
@@ -1266,7 +1556,7 @@ export const DashboardView: React.FC = () => {
         </div>
       </section>
 
-      {/* 8. Bottom Operational Grid: Recent Activity + Returnables + Vessel + Quick Help */}
+      {/* 8. Bottom Operational Grid */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 erp-card rounded-2xl overflow-hidden">
           <div className="px-5 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3">
@@ -1275,7 +1565,7 @@ export const DashboardView: React.FC = () => {
                 {tr(lang, 'সাম্প্রতিক লেনদেন ইতিহাস', 'Recent Transactions')}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                {tr(lang, `মোট ${transactions.length}টি সংরক্ষিত রেকর্ড`, `${transactions.length} total posted records`)}
+                {tr(lang, `মোট ${scopedTransactions.length}টি সংরক্ষিত রেকর্ড`, `${scopedTransactions.length} total posted records`)}
               </p>
             </div>
             <button
@@ -1286,13 +1576,13 @@ export const DashboardView: React.FC = () => {
               {tr(lang, 'সব রিপোর্ট →', 'All Reports →')}
             </button>
           </div>
-          {transactions.length === 0 ? (
+          {scopedTransactions.length === 0 ? (
             <div className="p-10 text-center text-xs text-slate-500">
               {tr(lang, 'কোনো লেনদেন এখনও হয়নি।', 'No transactions recorded yet.')}
             </div>
           ) : (
             <div className="divide-y divide-[var(--border-subtle)]">
-              {transactions.slice(0, 8).map((t) => (
+              {scopedTransactions.slice(0, 8).map((t) => (
                 <div
                   key={t.id}
                   onClick={() => navigateWithParam('inventory', t.itemId)}
@@ -1303,10 +1593,10 @@ export const DashboardView: React.FC = () => {
                       {TX_TYPE_LABELS[t.type][lang]} · {t.itemName}
                     </div>
                     <div className="text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                      {t.date} · <span className="font-mono">{t.txNumber}</span>
+                      {renderCompanyInline(t.companyId)} · {t.date} · <span className="font-mono">{t.txNumber}</span>
                       {t.vesselName ? ` · ${t.vesselName}` : ''}
                       {t.supplierName ? ` · ${t.supplierName}` : ''}
-                      {t.createdByName ? ` · ${t.createdByName}` : ''}
+                      {t.recipientName ? ` · ${t.recipientName}` : ''}
                     </div>
                   </div>
                   <div className="text-right shrink-0">
@@ -1334,10 +1624,10 @@ export const DashboardView: React.FC = () => {
               </h3>
               <button
                 type="button"
-                onClick={() => setActiveRoute('return')}
+                onClick={() => setDrillDown('returns')}
                 className="text-xs font-semibold text-[#064E3B] dark:text-[#D4AF37] hover:underline cursor-pointer"
               >
-                {tr(lang, 'রিটার্ন →', 'Returns →')}
+                {tr(lang, 'সব দেখুন →', 'View All →')}
               </button>
             </div>
             {outstandingIssues.length === 0 ? (
@@ -1359,7 +1649,7 @@ export const DashboardView: React.FC = () => {
                       <div className="min-w-0">
                         <div className="font-semibold truncate">{t.itemName}</div>
                         <div className={isOverdue ? 'text-rose-600 dark:text-rose-400 font-medium' : 'text-slate-500 dark:text-slate-400'}>
-                          {t.recipientName || t.vesselName || '—'} ·{' '}
+                          {renderCompanyInline(t.companyId)} · {t.recipientName || t.vesselName || '—'} ·{' '}
                           {t.expectedReturnDate || tr(lang, 'তারিখ নেই', 'No due date')}
                           {isOverdue ? tr(lang, ' (মেয়াদোত্তীর্ণ)', ' (Overdue)') : ''}
                         </div>
@@ -1375,10 +1665,19 @@ export const DashboardView: React.FC = () => {
           </div>
 
           <div className="erp-card rounded-2xl p-5">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2 mb-3">
-              <Anchor className="h-4 w-4 text-[#0F766E] dark:text-teal-400" />
-              {tr(lang, 'ভেসেল-ভিত্তিক বিতরণ (চালান সংখ্যা)', 'Vessel Distribution (Challans)')}
-            </h3>
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Anchor className="h-4 w-4 text-[#0F766E] dark:text-teal-400" />
+                {tr(lang, 'ভেসেল-ভিত্তিক বিতরণ (চালান সংখ্যা)', 'Vessel Distribution (Challans)')}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDrillDown('recipients')}
+                className="text-xs font-semibold text-[#064E3B] dark:text-[#D4AF37] hover:underline cursor-pointer"
+              >
+                {tr(lang, 'বিস্তারিত →', 'Details →')}
+              </button>
+            </div>
             {vesselStats.length === 0 ? (
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {tr(lang, 'কোনো ভেসেল ইস্যু ডেটা নেই।', 'No vessel issue records yet.')}
@@ -1399,7 +1698,6 @@ export const DashboardView: React.FC = () => {
             )}
           </div>
 
-          {/* Practical Owner Quick Shortcuts */}
           <div className="erp-card rounded-2xl p-5 space-y-2.5">
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
               {tr(lang, 'দ্রুত ব্যবস্থাপনা শর্টকাট', 'Quick Management Actions')}
@@ -1411,7 +1709,7 @@ export const DashboardView: React.FC = () => {
                 className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] px-3 py-2.5 text-left text-xs font-medium hover:bg-[var(--surface-hover)] cursor-pointer transition-colors"
               >
                 <Scale className="h-4 w-4 text-[#0F766E] shrink-0" />
-                <span className="truncate">{tr(lang, 'সহজ ক্রয় (KG/PCS/LTR)', 'Simple Buy')}</span>
+                <span className="truncate">{tr(lang, 'সহজ ক্রয় ও ইস্যু', 'Simple Buy / Issue')}</span>
               </button>
               {canPerform(profile?.role, 'admin') && (
                 <button
@@ -1452,6 +1750,7 @@ export const DashboardView: React.FC = () => {
           usable: 0,
           damaged: 0,
           outstanding: 0,
+          companies: new Set<string>(),
           locations: [],
         };
         const rateInfo = latestRateMap.get(selectedItem.id);
@@ -1459,8 +1758,14 @@ export const DashboardView: React.FC = () => {
           ? scaleMoney(unscaleQty(Math.max(0, agg.usable)) * unscaleMoney(rateInfo.rateScaled))
           : 0;
         return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-xs">
-            <div className="erp-modal w-full max-w-2xl max-h-[88vh] overflow-y-auto rounded-2xl animate-erp-in">
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-xs"
+            onClick={() => setSelectedItem(null)}
+          >
+            <div
+              className="erp-modal w-full max-w-2xl max-h-[88vh] overflow-y-auto rounded-2xl animate-erp-in"
+              onClick={(e) => e.stopPropagation()}
+            >
               <div className="sticky top-0 z-10 bg-[var(--surface-bg)] px-6 py-4 border-b border-[var(--border-subtle)] flex items-start justify-between gap-4">
                 <div className="min-w-0">
                   <div className="text-xs font-mono text-[#0F766E] dark:text-teal-400">
@@ -1485,7 +1790,6 @@ export const DashboardView: React.FC = () => {
               </div>
 
               <div className="p-6 space-y-5">
-                {/* Summary Numbers */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <div className="rounded-xl bg-[var(--surface-muted)]/60 p-3.5">
                     <div className="text-[11px] text-slate-500">{tr(lang, 'ব্যবহারযোগ্য', 'Usable')}</div>
@@ -1513,51 +1817,20 @@ export const DashboardView: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Alternate Units & Reorder Level */}
-                {(selectedItem.alternateUnits?.length || selectedItem.reorderLevelScaled) ? (
-                  <div className="text-xs text-slate-600 dark:text-slate-300 flex flex-wrap gap-x-4 gap-y-1 border-b border-[var(--border-subtle)] pb-4">
-                    {selectedItem.reorderLevelScaled ? (
-                      <span>
-                        {tr(lang, 'পুনঃঅর্ডার সীমা:', 'Reorder Level:')}{' '}
-                        <strong className="font-mono">
-                          {formatQty(selectedItem.reorderLevelScaled, selectedItem.baseUnitCode, lang)}
-                        </strong>
-                      </span>
-                    ) : null}
-                    {selectedItem.alternateUnits && selectedItem.alternateUnits.length > 0 && (
-                      <span>
-                        {tr(lang, 'বিকল্প ইউনিট:', 'Alternate Units:')}{' '}
-                        <strong className="font-mono">
-                          {selectedItem.alternateUnits
-                            .map((a) => `1 ${a.unitCode} = ${a.factorToBase} ${selectedItem.baseUnitCode}`)
-                            .join(' · ')}
-                        </strong>
-                      </span>
-                    )}
-                    {rateInfo && (
-                      <span>
-                        {tr(lang, 'সর্বশেষ দর:', 'Latest Rate:')}{' '}
-                        <strong className="font-mono">
-                          {formatBDTPlain(unscaleMoney(rateInfo.rateScaled), lang)}/{selectedItem.baseUnitCode}
-                        </strong>
-                      </span>
-                    )}
-                  </div>
-                ) : null}
-
-                {/* Warehouse Breakdown */}
                 <div>
                   <h4 className="text-xs font-bold text-slate-900 dark:text-white mb-2">
-                    {tr(lang, 'গুদাম-ভিত্তিক স্টক বিবরণ', 'Warehouse Breakdown')}
+                    {tr(lang, 'কোম্পানি ও গুদাম-ভিত্তিক স্টক বিবরণ', 'Company & Store Breakdown')}
                   </h4>
                   {agg.locations.length === 0 ? (
                     <p className="text-xs text-slate-500">{tr(lang, 'কোনো গুদামে স্টক নেই।', 'No warehouse stock yet.')}</p>
                   ) : (
                     <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] overflow-hidden">
-                      {agg.locations.map((loc) => (
-                        <div key={loc.locationId} className="px-4 py-2.5 flex items-center justify-between text-xs">
+                      {agg.locations.map((loc, idx) => (
+                        <div key={`${loc.locationId}-${loc.companyId}-${idx}`} className="px-4 py-2.5 flex items-center justify-between text-xs">
                           <span className="font-medium text-slate-800 dark:text-slate-200">
-                            {loc.locationName}
+                            {loc.locationName}{' '}
+                            <span className="text-slate-400">·</span>{' '}
+                            {renderCompanyInline(loc.companyId)}
                           </span>
                           <div className="flex items-center gap-3 font-mono tabular-nums">
                             <span className="font-bold text-slate-900 dark:text-white">
@@ -1575,7 +1848,6 @@ export const DashboardView: React.FC = () => {
                   )}
                 </div>
 
-                {/* Recent Item Transactions */}
                 <div>
                   <h4 className="text-xs font-bold text-slate-900 dark:text-white mb-2">
                     {tr(lang, 'সাম্প্রতিক লেনদেন (এই আইটেম)', 'Recent Item Activity')}
@@ -1588,10 +1860,10 @@ export const DashboardView: React.FC = () => {
                         <div key={t.id} className="px-4 py-2.5 flex items-center justify-between gap-2 text-xs">
                           <div className="min-w-0">
                             <div className="font-semibold text-slate-800 dark:text-slate-200 truncate">
-                              {TX_TYPE_LABELS[t.type][lang]} · {t.date}
+                              {TX_TYPE_LABELS[t.type][lang]} · {t.date} · {renderCompanyInline(t.companyId)}
                             </div>
                             <div className="text-slate-500 truncate">
-                              {t.supplierName || t.vesselName || t.destLocationName || t.sourceLocationName || t.txNumber}
+                              {t.supplierName || t.recipientName || t.vesselName || t.destLocationName || t.sourceLocationName || t.txNumber}
                             </div>
                           </div>
                           <span className="font-mono tabular-nums font-bold shrink-0">
@@ -1603,7 +1875,6 @@ export const DashboardView: React.FC = () => {
                   )}
                 </div>
 
-                {/* Quick Actions */}
                 <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[var(--border-subtle)]">
                   {canPerform(profile?.role, 'staff') && (
                     <>
@@ -1646,6 +1917,39 @@ export const DashboardView: React.FC = () => {
           </div>
         );
       })()}
+
+      {/* Whole-App Headline Drill-Down Modal */}
+      {drillDown && (
+        <DashboardDrillDownModal
+          kind={drillDown}
+          balances={scopedBalances}
+          transactions={scopedTransactions}
+          activeItems={activeItems}
+          unitGroups={unitGroups}
+          latestRateMap={latestRateMap}
+          onClose={() => setDrillDown(null)}
+          onNavigate={setActiveRoute}
+          onNavigateWithParam={navigateWithParam}
+          onPrintChallan={(challanNo, txs) => setPrintChallan({ challanNo, txs })}
+        />
+      )}
+
+      {/* Simple 4-Step Usage Guide Modal */}
+      {showGuide && (
+        <DashboardGuideModal
+          onClose={() => setShowGuide(false)}
+          onNavigate={setActiveRoute}
+        />
+      )}
+
+      {/* Print Challan Modal opened directly from Dashboard drill-down */}
+      {printChallan && (
+        <PrintChallanModal
+          challanNo={printChallan.challanNo}
+          transactions={printChallan.txs}
+          onClose={() => setPrintChallan(null)}
+        />
+      )}
     </div>
   );
 };

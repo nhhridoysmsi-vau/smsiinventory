@@ -4,14 +4,23 @@ import { Search, Download, Plus, SlidersHorizontal, ArrowUpDown, RotateCcw, X } 
 import { db, getFriendlyBnError } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useERP } from '../context/ERPContext';
-import { InventoryTransaction, MasterType, TxStatus, TxType } from '../types/erp';
+import { CompanyId, InventoryTransaction, MasterType, TxStatus, TxType } from '../types/erp';
 import { canPerform, tr, TX_STATUS_LABELS, TX_TYPE_LABELS } from '../i18n/translations';
-import { formatBDT, formatQty, getDhakaNow, makeSafeId } from '../utils/units';
+import {
+  formatBDT,
+  formatQty,
+  getCompanyMeta,
+  getDhakaNow,
+  makeSafeId,
+  normalizeCompanyId,
+} from '../utils/units';
 import { postOpeningStock, reversePostedTransaction } from '../services/inventoryEngine';
 import { exportRowsToXLSX, mapTransactionRowsForExport } from '../services/exportService';
+import { CompanyPicker } from '../components/CompanyPicker';
 
 const ALL_COLS = [
   'date',
+  'company',
   'txNumber',
   'type',
   'item',
@@ -26,7 +35,18 @@ const ALL_COLS = [
 
 export const InventoryLedgerView: React.FC = () => {
   const { profile } = useAuth();
-  const { lang, items, masterData, stockBalances, transactions, units, routeParam, showToast } = useERP();
+  const {
+    lang,
+    activeCompany,
+    entryDefaultCompany,
+    items,
+    masterData,
+    stockBalances,
+    transactions,
+    units,
+    routeParam,
+    showToast,
+  } = useERP();
   const isAdmin = canPerform(profile?.role, 'admin');
   const isStaff = canPerform(profile?.role, 'staff');
 
@@ -50,6 +70,7 @@ export const InventoryLedgerView: React.FC = () => {
 
   // Opening Stock modal
   const [openModal, setOpenModal] = useState(false);
+  const [opCompanyId, setOpCompanyId] = useState<CompanyId>(entryDefaultCompany);
   const [opItemId, setOpItemId] = useState('');
   const [opLocId, setOpLocId] = useState('wh_main');
   const [opQty, setOpQty] = useState('');
@@ -57,6 +78,12 @@ export const InventoryLedgerView: React.FC = () => {
   const [opDate, setOpDate] = useState(getDhakaNow().date);
   const [opNotes, setOpNotes] = useState('');
   const [busy, setBusy] = useState(false);
+
+  React.useEffect(() => {
+    if (activeCompany === 'smsi' || activeCompany === 'seaquant') {
+      setOpCompanyId(activeCompany);
+    }
+  }, [activeCompany]);
 
   // Correction / Reversal modal
   const [corrTx, setCorrTx] = useState<InventoryTransaction | null>(null);
@@ -82,6 +109,7 @@ export const InventoryLedgerView: React.FC = () => {
   const filteredBalances = useMemo(() => {
     const q = search.trim().toLowerCase();
     return stockBalances.filter((b) => {
+      if (activeCompany !== 'all' && normalizeCompanyId(b.companyId) !== activeCompany) return false;
       if (filterItem && b.itemId !== filterItem) return false;
       if (filterUnit && b.unit !== filterUnit) return false;
       if (!q) return true;
@@ -91,11 +119,12 @@ export const InventoryLedgerView: React.FC = () => {
         b.locationName.toLowerCase().includes(q)
       );
     });
-  }, [stockBalances, search, filterItem, filterUnit]);
+  }, [stockBalances, activeCompany, search, filterItem, filterUnit]);
 
   const filteredTxs = useMemo(() => {
     const q = search.trim().toLowerCase();
     const res = transactions.filter((t) => {
+      if (activeCompany !== 'all' && normalizeCompanyId(t.companyId) !== activeCompany) return false;
       if (filterItem && t.itemId !== filterItem) return false;
       if (filterType && t.type !== filterType) return false;
       if (filterUnit && t.unit !== filterUnit) return false;
@@ -119,7 +148,7 @@ export const InventoryLedgerView: React.FC = () => {
     });
     res.sort((a, b) => (sortDesc ? b.date.localeCompare(a.date) : a.date.localeCompare(b.date)));
     return res;
-  }, [transactions, search, filterItem, filterType, filterUnit, filterVessel, filterGhat, filterSupplier, filterStatus, dateFrom, dateTo, sortDesc]);
+  }, [transactions, activeCompany, search, filterItem, filterType, filterUnit, filterVessel, filterGhat, filterSupplier, filterStatus, dateFrom, dateTo, sortDesc]);
 
   const totalPages = Math.max(1, Math.ceil(filteredTxs.length / pageSize));
   const pagedTxs = filteredTxs.slice((page - 1) * pageSize, page * pageSize);
@@ -135,6 +164,7 @@ export const InventoryLedgerView: React.FC = () => {
       await postOpeningStock({
         user: profile,
         txId: makeSafeId('opn'),
+        companyId: opCompanyId,
         date: opDate,
         time: getDhakaNow().time,
         item,
@@ -331,12 +361,20 @@ export const InventoryLedgerView: React.FC = () => {
                 {filteredBalances.length === 0 ? (
                   <tr><td colSpan={11} className="p-8 text-center text-slate-500">{tr(lang, 'কোনো স্টক ব্যালেন্স পাওয়া যায়নি।', 'No stock balances yet.')}</td></tr>
                 ) : (
-                  filteredBalances.map((b) => (
-                    <tr key={b.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
-                      <td className="px-3 py-3">
-                        <div className="font-semibold text-slate-900 dark:text-white">{b.itemName}</div>
-                        <div className="text-[11px] text-slate-500 font-mono">{b.locationName} · {b.unit}</div>
-                      </td>
+                  filteredBalances.map((b) => {
+                    const co = getCompanyMeta(b.companyId);
+                    return (
+                      <tr key={b.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                        <td className="px-3 py-3">
+                          <div className="font-semibold text-slate-900 dark:text-white">{b.itemName}</div>
+                          <div className="text-[11px] text-slate-500 font-mono">
+                            <span className={`font-sans font-semibold ${co.textClass}`}>
+                              {lang === 'bn' ? co.shortNameBn : co.shortName}
+                            </span>
+                            {' · '}
+                            {b.locationName} · {b.unit}
+                          </div>
+                        </td>
                       <td className="px-2 py-3 text-right font-mono tabular-nums">{formatQty(b.openingScaled, '', lang).trim()}</td>
                       <td className="px-2 py-3 text-right font-mono tabular-nums text-[#064E3B] dark:text-emerald-400">{formatQty(b.purchasedScaled, '', lang).trim()}</td>
                       <td className="px-2 py-3 text-right font-mono tabular-nums text-amber-700 dark:text-amber-400">{formatQty(b.issuedScaled, '', lang).trim()}</td>
@@ -352,7 +390,8 @@ export const InventoryLedgerView: React.FC = () => {
                         {b.outstandingReturnableScaled > 0 ? formatQty(b.outstandingReturnableScaled, b.unit, lang) : '—'}
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -374,6 +413,7 @@ export const InventoryLedgerView: React.FC = () => {
                       </button>
                     </th>
                   )}
+                  {visibleCols.includes('company') && <th className="px-3 py-3 text-left font-medium">{tr(lang, 'কোম্পানি', 'Company')}</th>}
                   {visibleCols.includes('txNumber') && <th className="px-3 py-3 text-left font-medium">{tr(lang, 'নম্বর', 'Tx No')}</th>}
                   {visibleCols.includes('type') && <th className="px-3 py-3 text-left font-medium">{tr(lang, 'ধরন', 'Type')}</th>}
                   {visibleCols.includes('item') && <th className="px-3 py-3 text-left font-medium">{tr(lang, 'আইটেম', 'Item')}</th>}
@@ -388,36 +428,44 @@ export const InventoryLedgerView: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
                 {pagedTxs.length === 0 ? (
-                  <tr><td colSpan={11} className="p-8 text-center text-slate-500">{tr(lang, 'কোনো লেনদেন পাওয়া যায়নি।', 'No matching transactions.')}</td></tr>
+                  <tr><td colSpan={12} className="p-8 text-center text-slate-500">{tr(lang, 'কোনো লেনদেন পাওয়া যায়নি।', 'No matching transactions.')}</td></tr>
                 ) : (
-                  pagedTxs.map((t) => (
-                    <tr key={t.id} className={t.status === TxStatus.REVERSED ? 'opacity-50 line-through' : ''}>
-                      {visibleCols.includes('date') && <td className="px-3 py-2.5 tabular-nums whitespace-nowrap">{t.date}</td>}
-                      {visibleCols.includes('txNumber') && <td className="px-3 py-2.5 font-mono whitespace-nowrap">{t.txNumber}</td>}
-                      {visibleCols.includes('type') && <td className="px-3 py-2.5 font-medium whitespace-nowrap">{TX_TYPE_LABELS[t.type][lang]}</td>}
-                      {visibleCols.includes('item') && <td className="px-3 py-2.5 font-medium">{t.itemName}</td>}
-                      {visibleCols.includes('qty') && <td className="px-3 py-2.5 text-right font-mono tabular-nums font-semibold whitespace-nowrap">{formatQty(t.qtyScaled, t.unit, lang)}</td>}
-                      {visibleCols.includes('amount') && <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">{t.totalAmountScaled ? formatBDT(t.totalAmountScaled, lang) : '—'}</td>}
-                      {visibleCols.includes('location') && <td className="px-3 py-2.5">{t.destLocationName || t.sourceLocationName || '—'}</td>}
-                      {visibleCols.includes('party') && <td className="px-3 py-2.5">{[t.vesselName, t.ghatName, t.supplierName, t.recipientName].filter(Boolean).join(' · ') || '—'}</td>}
-                      {visibleCols.includes('status') && <td className="px-3 py-2.5">{TX_STATUS_LABELS[t.status][lang]}</td>}
-                      {visibleCols.includes('creator') && <td className="px-3 py-2.5">{t.createdByName || '—'}</td>}
-                      {isStaff && (
-                        <td className="px-3 py-2.5 text-right">
-                          {t.status === TxStatus.POSTED && t.type !== TxType.REVERSAL && t.type !== TxType.TRANSFER && (
-                            <button
-                              type="button"
-                              onClick={() => setCorrTx(t)}
-                              title={isAdmin ? tr(lang, 'রিভার্স করুন', 'Reverse') : tr(lang, 'সংশোধন আবেদন', 'Request Correction')}
-                              className="p-1 text-amber-600 hover:bg-amber-50 rounded cursor-pointer"
-                            >
-                              <RotateCcw className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </td>
-                      )}
-                    </tr>
-                  ))
+                  pagedTxs.map((t) => {
+                    const co = getCompanyMeta(t.companyId);
+                    return (
+                      <tr key={t.id} className={t.status === TxStatus.REVERSED ? 'opacity-50 line-through' : ''}>
+                        {visibleCols.includes('date') && <td className="px-3 py-2.5 tabular-nums whitespace-nowrap">{t.date}</td>}
+                        {visibleCols.includes('company') && (
+                          <td className={`px-3 py-2.5 font-semibold whitespace-nowrap ${co.textClass}`}>
+                            {lang === 'bn' ? co.shortNameBn : co.shortName}
+                          </td>
+                        )}
+                        {visibleCols.includes('txNumber') && <td className="px-3 py-2.5 font-mono whitespace-nowrap">{t.txNumber}</td>}
+                        {visibleCols.includes('type') && <td className="px-3 py-2.5 font-medium whitespace-nowrap">{TX_TYPE_LABELS[t.type][lang]}</td>}
+                        {visibleCols.includes('item') && <td className="px-3 py-2.5 font-medium">{t.itemName}</td>}
+                        {visibleCols.includes('qty') && <td className="px-3 py-2.5 text-right font-mono tabular-nums font-semibold whitespace-nowrap">{formatQty(t.qtyScaled, t.unit, lang)}</td>}
+                        {visibleCols.includes('amount') && <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">{t.totalAmountScaled ? formatBDT(t.totalAmountScaled, lang) : '—'}</td>}
+                        {visibleCols.includes('location') && <td className="px-3 py-2.5">{t.destLocationName || t.sourceLocationName || '—'}</td>}
+                        {visibleCols.includes('party') && <td className="px-3 py-2.5">{[t.vesselName, t.ghatName, t.supplierName, t.recipientName].filter(Boolean).join(' · ') || '—'}</td>}
+                        {visibleCols.includes('status') && <td className="px-3 py-2.5">{TX_STATUS_LABELS[t.status][lang]}</td>}
+                        {visibleCols.includes('creator') && <td className="px-3 py-2.5">{t.createdByName || '—'}</td>}
+                        {isStaff && (
+                          <td className="px-3 py-2.5 text-right">
+                            {t.status === TxStatus.POSTED && t.type !== TxType.REVERSAL && t.type !== TxType.TRANSFER && (
+                              <button
+                                type="button"
+                                onClick={() => setCorrTx(t)}
+                                title={isAdmin ? tr(lang, 'রিভার্স করুন', 'Reverse') : tr(lang, 'সংশোধন আবেদন', 'Request Correction')}
+                                className="p-1 text-amber-600 hover:bg-amber-50 rounded cursor-pointer"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -445,6 +493,14 @@ export const InventoryLedgerView: React.FC = () => {
               <h3 className="text-base font-bold">{tr(lang, 'ওপেনিং স্টক এন্ট্রি', 'Opening Stock Entry')}</h3>
               <button type="button" onClick={() => setOpenModal(false)} className="p-1 cursor-pointer"><X className="h-4 w-4" /></button>
             </div>
+            <CompanyPicker
+              value={opCompanyId}
+              onChange={setOpCompanyId}
+              lang={lang}
+              compact
+              labelBn="কোন কোম্পানির ওপেনিং স্টক? *"
+              labelEn="Company *"
+            />
             <input type="date" required value={opDate} onChange={(e) => setOpDate(e.target.value)} className="w-full rounded-lg border border-[var(--border-subtle)] bg-transparent px-3 py-2 text-sm" />
             <select required value={opItemId} onChange={(e) => setOpItemId(e.target.value)} className="w-full rounded-lg border border-[var(--border-subtle)] bg-white dark:bg-[#0E1B2E] px-3 py-2 text-sm">
               <option value="">{tr(lang, 'আইটেম বেছে নিন', 'Select item')}</option>

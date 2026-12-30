@@ -2,15 +2,17 @@ import React, { useMemo, useState } from 'react';
 import { ArrowUpRight, Plus, Printer, Trash2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useERP } from '../context/ERPContext';
-import { InventoryTransaction, MasterType, TxType } from '../types/erp';
+import { CompanyId, InventoryTransaction, MasterType, TxType } from '../types/erp';
 import { canPerform, tr } from '../i18n/translations';
 import {
   buildBalanceId,
   formatQty,
+  getCompanyMeta,
   getConversionFactor,
   getDhakaNow,
   makeSafeId,
   makeTxNumber,
+  normalizeCompanyId,
   scaleQty,
   unscaleQty,
   validateUnitDecimal,
@@ -18,6 +20,7 @@ import {
 import { postIssueBatch } from '../services/inventoryEngine';
 import { getFriendlyBnError } from '../lib/firebase';
 import { PrintChallanModal } from '../components/PrintChallanModal';
+import { CompanyPicker } from '../components/CompanyPicker';
 
 interface IssueLine {
   itemId: string;
@@ -29,6 +32,8 @@ export const IssueView: React.FC = () => {
   const { profile } = useAuth();
   const {
     lang,
+    activeCompany,
+    entryDefaultCompany,
     items,
     units,
     masterData,
@@ -97,6 +102,7 @@ export const IssueView: React.FC = () => {
 
   const now = getDhakaNow();
   const [txGroupId, setTxGroupId] = useState(() => makeSafeId('iss'));
+  const [companyId, setCompanyId] = useState<CompanyId>(entryDefaultCompany);
   const [date, setDate] = useState(now.date);
   const [time, setTime] = useState(now.time);
   const [challanNo, setChallanNo] = useState(() => makeTxNumber('CHL'));
@@ -118,6 +124,12 @@ export const IssueView: React.FC = () => {
   ]);
   const [busy, setBusy] = useState(false);
 
+  React.useEffect(() => {
+    if (activeCompany === 'smsi' || activeCompany === 'seaquant') {
+      setCompanyId(activeCompany);
+    }
+  }, [activeCompany]);
+
   const [printChallan, setPrintChallan] = useState<{ challanNo: string; txs: InventoryTransaction[] } | null>(null);
 
   const balanceMap = useMemo(() => {
@@ -129,13 +141,20 @@ export const IssueView: React.FC = () => {
   }, [stockBalances]);
 
   const issueHistory = useMemo(
-    () => transactions.filter((t) => t.type === TxType.ISSUE).slice(0, 60),
-    [transactions]
+    () =>
+      transactions
+        .filter(
+          (t) =>
+            t.type === TxType.ISSUE &&
+            (activeCompany === 'all' || normalizeCompanyId(t.companyId) === activeCompany)
+        )
+        .slice(0, 60),
+    [transactions, activeCompany]
   );
 
   const getAvailableScaled = (itemId: string) => {
     if (!itemId || !locationId) return 0;
-    return balanceMap.get(buildBalanceId(itemId, locationId)) || 0;
+    return balanceMap.get(buildBalanceId(itemId, locationId, companyId)) || 0;
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -183,6 +202,7 @@ export const IssueView: React.FC = () => {
       await postIssueBatch({
         user: profile,
         txGroupId,
+        companyId,
         date,
         time,
         challanNo: challanNo.trim(),
@@ -201,7 +221,7 @@ export const IssueView: React.FC = () => {
         lines: mapped,
       });
 
-      updateStickyPrefs({ lastLocationId: locationId });
+      updateStickyPrefs({ lastLocationId: locationId, lastCompanyId: companyId });
       showToast('success', tr(lang, `ইস্যু চালান ${challanNo} সফলভাবে সম্পন্ন হয়েছে!`, `Issue Challan ${challanNo} posted!`));
       setTxGroupId(makeSafeId('iss'));
       setChallanNo(makeTxNumber('CHL'));
@@ -236,6 +256,15 @@ export const IssueView: React.FC = () => {
             </div>
             <span className="text-xs font-mono text-slate-500">{challanNo}</span>
           </div>
+
+          <CompanyPicker
+            value={companyId}
+            onChange={setCompanyId}
+            lang={lang}
+            compact
+            labelBn="কোন কোম্পানির মালামাল বিতরণ করছেন? *"
+            labelEn="Issuing Company *"
+          />
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
             <div>
@@ -409,6 +438,7 @@ export const IssueView: React.FC = () => {
             <thead className="bg-slate-50 dark:bg-slate-900/60 text-xs text-slate-500">
               <tr>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'তারিখ', 'Date')}</th>
+                <th className="px-4 py-3 text-left font-medium">{tr(lang, 'কোম্পানি', 'Company')}</th>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'চালান নং', 'Challan')}</th>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'আইটেম', 'Item')}</th>
                 <th className="px-4 py-3 text-left font-medium">{tr(lang, 'গ্রহীতা / ভেসেল', 'Recipient / Vessel')}</th>
@@ -418,31 +448,37 @@ export const IssueView: React.FC = () => {
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
               {issueHistory.length === 0 ? (
-                <tr><td colSpan={6} className="p-8 text-center text-xs text-slate-500">{tr(lang, 'কোনো ইস্যু রেকর্ড নেই।', 'No issue records yet.')}</td></tr>
+                <tr><td colSpan={7} className="p-8 text-center text-xs text-slate-500">{tr(lang, 'কোনো ইস্যু রেকর্ড নেই।', 'No issue records yet.')}</td></tr>
               ) : (
-                issueHistory.map((t) => (
-                  <tr key={t.id}>
-                    <td className="px-4 py-3 text-xs tabular-nums">{t.date}</td>
-                    <td className="px-4 py-3 font-mono text-xs">{t.challanNo || t.txNumber}</td>
-                    <td className="px-4 py-3 font-medium">{t.itemName}</td>
-                    <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-400">
-                      {t.recipientName || '—'} {t.vesselName ? `· ${t.vesselName}` : ''} {t.ghatName ? `· ${t.ghatName}` : ''}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold">
-                      {formatQty(t.qtyScaled, t.unit, lang)}
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      <button
-                        type="button"
-                        onClick={() => openPrintForChallan(t.challanNo || t.txNumber)}
-                        className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium text-[#064E3B] dark:text-[#D4AF37] hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                      >
-                        <Printer className="h-3.5 w-3.5" />
-                        {tr(lang, 'চালান', 'Challan')}
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                issueHistory.map((t) => {
+                  const co = getCompanyMeta(t.companyId);
+                  return (
+                    <tr key={t.id}>
+                      <td className="px-4 py-3 text-xs tabular-nums">{t.date}</td>
+                      <td className={`px-4 py-3 text-xs font-semibold whitespace-nowrap ${co.textClass}`}>
+                        {lang === 'bn' ? co.shortNameBn : co.shortName}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs">{t.challanNo || t.txNumber}</td>
+                      <td className="px-4 py-3 font-medium">{t.itemName}</td>
+                      <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-400">
+                        {t.recipientName || '—'} {t.vesselName ? `· ${t.vesselName}` : ''} {t.ghatName ? `· ${t.ghatName}` : ''}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold">
+                        {formatQty(t.qtyScaled, t.unit, lang)}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => openPrintForChallan(t.challanNo || t.txNumber)}
+                          className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium text-[#064E3B] dark:text-[#D4AF37] hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          <Printer className="h-3.5 w-3.5" />
+                          {tr(lang, 'চালান', 'Challan')}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
