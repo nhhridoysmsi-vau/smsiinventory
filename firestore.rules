@@ -598,10 +598,17 @@ service cloud.firestore {
         && incoming().unit == existing().unit
         && incoming().updatedAt == request.time
         && (
-          // Admin / Super Admin can approve pending entries or mark reversed
+          // Admin / Super Admin can approve pending entries, mark reversed, reassign company, or correct metadata details
           (
             isAdmin()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reversedByTxId', 'notes', 'updatedAt'])
+            && (!('companyId' in incoming()) || incoming().companyId in ['smsi', 'seaquant'])
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'companyId', 'companyName', 'status', 'reversedByTxId',
+              'date', 'invoiceNo', 'challanNo',
+              'supplierName', 'recipientName', 'vesselName', 'ghatName', 'departmentName',
+              'purpose', 'expectedReturnDate', 'paymentStatus', 'paymentMethod',
+              'notes', 'updatedAt'
+            ])
           )
           // Staff/Supervisor processing a linked material return increments returnedQtyScaled
           || (

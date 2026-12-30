@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
-import { Search, Download, Plus, SlidersHorizontal, ArrowUpDown, RotateCcw, X } from 'lucide-react';
+import { Search, Download, Plus, SlidersHorizontal, ArrowUpDown, RotateCcw, Pencil, X } from 'lucide-react';
 import { db, getFriendlyBnError } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useERP } from '../context/ERPContext';
@@ -17,6 +17,7 @@ import {
 import { postOpeningStock, reversePostedTransaction } from '../services/inventoryEngine';
 import { exportRowsToXLSX, mapTransactionRowsForExport } from '../services/exportService';
 import { CompanyPicker } from '../components/CompanyPicker';
+import { EditTransactionModal } from '../components/EditTransactionModal';
 
 const ALL_COLS = [
   'date',
@@ -88,6 +89,8 @@ export const InventoryLedgerView: React.FC = () => {
   // Correction / Reversal modal
   const [corrTx, setCorrTx] = useState<InventoryTransaction | null>(null);
   const [corrReason, setCorrReason] = useState('');
+  // Edit / Company Reassignment modal (Admin)
+  const [editTx, setEditTx] = useState<InventoryTransaction | null>(null);
 
   const warehouses = useMemo(
     () => masterData.filter((m) => (m.type === MasterType.WAREHOUSE || m.type === MasterType.OFFICE) && m.isActive),
@@ -401,7 +404,19 @@ export const InventoryLedgerView: React.FC = () => {
 
       {/* Advanced Ledger Table */}
       {tab === 'ledger' && (
-        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-bg)] overflow-hidden">
+        <div className="space-y-3">
+          {isAdmin && (
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-muted)]/50 px-4 py-2.5 text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                {tr(
+                  lang,
+                  'আগের এন্ট্রিগুলো কোম্পানি অনুযায়ী ভাগ করতে বা তথ্য ভুল ঠিক করতে প্রতিটি সারির পেন্সিল (এডিট / কোম্পানি) বাটনে ক্লিক করুন। পরিমাণ ভুল হলে রিভার্স বাটনে বাতিল করে নতুন এন্ট্রি দিন।',
+                  'Click the Edit/Company icon on any row to move older entries between San Marine & Seaquant or edit details. Use Reverse to cancel wrong quantities.'
+                )}
+              </span>
+            </div>
+          )}
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-bg)] overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead className="bg-slate-50 dark:bg-slate-900/60 text-slate-500">
@@ -450,17 +465,29 @@ export const InventoryLedgerView: React.FC = () => {
                         {visibleCols.includes('status') && <td className="px-3 py-2.5">{TX_STATUS_LABELS[t.status][lang]}</td>}
                         {visibleCols.includes('creator') && <td className="px-3 py-2.5">{t.createdByName || '—'}</td>}
                         {isStaff && (
-                          <td className="px-3 py-2.5 text-right">
-                            {t.status === TxStatus.POSTED && t.type !== TxType.REVERSAL && t.type !== TxType.TRANSFER && (
-                              <button
-                                type="button"
-                                onClick={() => setCorrTx(t)}
-                                title={isAdmin ? tr(lang, 'রিভার্স করুন', 'Reverse') : tr(lang, 'সংশোধন আবেদন', 'Request Correction')}
-                                className="p-1 text-amber-600 hover:bg-amber-50 rounded cursor-pointer"
-                              >
-                                <RotateCcw className="h-3.5 w-3.5" />
-                              </button>
-                            )}
+                          <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              {isAdmin && t.status !== TxStatus.REVERSED && (
+                                <button
+                                  type="button"
+                                  onClick={() => setEditTx(t)}
+                                  title={tr(lang, 'এডিট / কোম্পানি বদলান', 'Edit / Change Company')}
+                                  className="p-1 text-sky-700 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-900/30 rounded cursor-pointer"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                              {t.status === TxStatus.POSTED && t.type !== TxType.REVERSAL && t.type !== TxType.TRANSFER && (
+                                <button
+                                  type="button"
+                                  onClick={() => setCorrTx(t)}
+                                  title={isAdmin ? tr(lang, 'রিভার্স / বাতিল করুন', 'Reverse / Cancel') : tr(lang, 'সংশোধন আবেদন', 'Request Correction')}
+                                  className="p-1 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-900/30 rounded cursor-pointer"
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
                           </td>
                         )}
                       </tr>
@@ -482,6 +509,7 @@ export const InventoryLedgerView: React.FC = () => {
               </button>
             </div>
           </div>
+        </div>
         </div>
       )}
 
@@ -538,6 +566,15 @@ export const InventoryLedgerView: React.FC = () => {
             </div>
           </form>
         </div>
+      )}
+
+      {/* Admin Edit / Company Reassignment Modal */}
+      {editTx && profile && (
+        <EditTransactionModal
+          txRecord={editTx}
+          user={profile}
+          onClose={() => setEditTx(null)}
+        />
       )}
     </div>
   );
