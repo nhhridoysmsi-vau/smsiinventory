@@ -89,9 +89,16 @@ export function getFriendlyBnError(error: unknown, lang: 'bn' | 'en' = 'bn'): st
       : 'Source and destination locations cannot be the same.';
   }
   if (raw.includes('permission-denied') || raw.includes('Missing or insufficient permissions')) {
+    let pathHint = '';
+    try {
+      const parsed = JSON.parse(raw) as { path?: string };
+      if (parsed?.path) pathHint = ` (${parsed.path})`;
+    } catch {
+      // ignore non-JSON errors
+    }
     return lang === 'bn'
-      ? 'এই কাজের জন্য আপনার অনুমতি নেই অথবা আপনার ইমেইল/অ্যাকাউন্ট অনুমোদিত নয়।'
-      : 'Permission denied or your account/email is not approved for this action.';
+      ? `সার্ভার অনুমতি দেয়নি${pathHint}। দয়া করে পেজটি একবার রিফ্রেশ করে আবার চেষ্টা করুন; সমস্যা থাকলে Admin-কে জানান।`
+      : `Permission denied by security rules${pathHint}. Please refresh the page and try again, or contact an Admin.`;
   }
   if (raw.includes('the client is offline') || raw.includes('network')) {
     return lang === 'bn'

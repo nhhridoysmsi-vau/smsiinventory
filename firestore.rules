@@ -563,7 +563,7 @@ service cloud.firestore {
         && incoming().itemId == existing().itemId
         && incoming().locationId == existing().locationId
         && incoming().unit == existing().unit
-        && (!('companyId' in existing()) || !('companyId' in incoming()) || incoming().companyId == existing().companyId)
+        && (!('companyId' in existing()) || existing().companyId == null || existing().companyId == '' || !('companyId' in incoming()) || incoming().companyId == existing().companyId)
         && incoming().version == existing().version + 1
         && incoming().updatedAt == request.time
         && isStaffOrAbove();

@@ -1326,25 +1326,25 @@ export async function reassignTransactionCompany(params: {
 
       const stubItem: InventoryItem = {
         id: t.itemId,
-        sku: t.itemCode || oldCur.itemCode || t.itemId,
-        name: t.itemName,
-        baseUnitCode: t.unit,
+        sku: (t.itemCode || oldCur.itemCode || t.itemId).slice(0, 64),
+        name: (t.itemName || oldCur.itemName || 'Item').slice(0, 160),
+        baseUnitCode: t.unit.slice(0, 24),
         isReturnable: Boolean(t.isReturnable),
         isActive: true,
         createdBy: params.user.uid,
       };
       const baseNew = newCur
         ? { ...newCur }
-        : (emptyBalanceBase(stubItem, locId, locName, newCo.id) as StockBalance);
+        : (emptyBalanceBase(stubItem, locId, locName.slice(0, 140), newCo.id) as StockBalance);
 
       const oldUpdate: Record<string, unknown> = {
-        ...(!oldCur.companyId ? { companyId: oldCo.id, companyName: oldCo.name } : {}),
+        ...(oldCur.companyId === undefined ? { companyId: oldCo.id, companyName: oldCo.name } : {}),
         version: num(oldCur.version) + 1,
         updatedAt: serverTimestamp(),
       };
       const newPatch: Record<string, unknown> = {
         ...(!newExists ? baseNew : {}),
-        ...(!baseNew.companyId ? { companyId: newCo.id, companyName: newCo.name } : {}),
+        ...(!newExists ? { companyId: newCo.id, companyName: newCo.name } : {}),
         version: newExists ? num(baseNew.version) + 1 : 1,
         updatedAt: serverTimestamp(),
       };
@@ -1432,16 +1432,16 @@ export async function reassignTransactionCompany(params: {
         tx.set(newBalRef, newPatch);
       }
 
-      const reasonNote = params.reason?.trim()
-        ? `${t.notes ? t.notes + ' | ' : ''}কোম্পানি পরিবর্তন (${oldCo.code}→${newCo.code}): ${params.reason.trim()}`.slice(0, 600)
-        : t.notes || '';
-
-      tx.update(txRef, {
+      const txUpdate: Record<string, unknown> = {
         companyId: newCo.id,
         companyName: newCo.name,
-        notes: reasonNote,
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (params.reason?.trim()) {
+        txUpdate.notes = `${t.notes ? t.notes + ' | ' : ''}কোম্পানি পরিবর্তন (${oldCo.code}→${newCo.code}): ${params.reason.trim()}`.slice(0, 600);
+      }
+
+      tx.update(txRef, txUpdate);
     });
   } catch (err) {
     if (err instanceof Error && err.message.startsWith('INSUFFICIENT_MOVE:')) {
