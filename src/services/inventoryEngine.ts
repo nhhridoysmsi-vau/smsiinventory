@@ -1271,10 +1271,9 @@ export async function reassignTransactionCompany(params: {
   reason?: string;
 }): Promise<void> {
   const t = params.txRecord;
-  const oldCo = getCompanyMeta(t.companyId);
-  const newCo = getCompanyMeta(params.newCompanyId);
+  const targetCo = getCompanyMeta(params.newCompanyId);
 
-  if (oldCo.id === newCo.id) {
+  if (normalizeCompanyId(t.companyId) === targetCo.id) {
     throw new Error('এই লেনদেনটি আগেই নির্বাচিত কোম্পানিতে আছে।');
   }
   if (t.status === TxStatus.REVERSED) {
@@ -1287,69 +1286,97 @@ export async function reassignTransactionCompany(params: {
     throw new Error('এই ইস্যুর বিপরীতে আগেই আংশিক বা পূর্ণ রিটার্ন এন্ট্রি আছে — আগে রিটার্ন এন্ট্রিটি রিভার্স করুন।');
   }
 
-  const locId =
-    t.type === TxType.PURCHASE || t.type === TxType.OPENING || t.type === TxType.RETURN
-      ? t.destLocationId
-      : t.sourceLocationId;
-  const locName =
-    t.type === TxType.PURCHASE || t.type === TxType.OPENING || t.type === TxType.RETURN
-      ? t.destLocationName || locId || ''
-      : t.sourceLocationName || locId || '';
-
-  if (!locId) {
-    throw new Error('লেনদেনের গুদাম লোকেশন পাওয়া যায়নি।');
-  }
-
-  const oldBalId = buildBalanceId(t.itemId, locId, oldCo.id);
-  const newBalId = buildBalanceId(t.itemId, locId, newCo.id);
-  const qty = num(t.qtyScaled);
+  let resolvedOldCo = getCompanyMeta(t.companyId);
+  let debugContext = `tx=${t.id} | role=${params.user.role}`;
 
   try {
     await runTransaction(db, async (tx) => {
       const txRef = doc(db, 'transactions', t.id);
+      const liveTxSnap = await tx.get(txRef);
+      if (!liveTxSnap.exists()) {
+        throw new Error('CUSTOM_MOVE: লেনদেনটি পাওয়া যায়নি। পেজটি রিফ্রেশ করে দেখুন।');
+      }
+      const liveTx = liveTxSnap.data() as InventoryTransaction;
+
+      const oldCo = getCompanyMeta(liveTx.companyId);
+      resolvedOldCo = oldCo;
+      if (oldCo.id === targetCo.id) {
+        throw new Error('CUSTOM_MOVE: এই লেনদেনটি আগেই নির্বাচিত কোম্পানিতে আছে।');
+      }
+      if (liveTx.status === TxStatus.REVERSED) {
+        throw new Error('CUSTOM_MOVE: লেনদেনটি আগেই রিভার্স হয়েছে।');
+      }
+      if (liveTx.type === TxType.REVERSAL || liveTx.type === TxType.ADJUSTMENT || liveTx.type === TxType.TRANSFER) {
+        throw new Error('CUSTOM_MOVE: ট্রান্সফার, অ্যাডজাস্টমেন্ট বা রিভার্সাল সরাসরি সরানো যাবে না; নতুন এন্ট্রি করুন।');
+      }
+      if (liveTx.type === TxType.ISSUE && num(liveTx.returnedQtyScaled) > 0) {
+        throw new Error('CUSTOM_MOVE: এই ইস্যুর বিপরীতে আগেই আংশিক বা পূর্ণ রিটার্ন এন্ট্রি আছে — আগে রিটার্ন এন্ট্রিটি রিভার্স বা ডিলিট করুন।');
+      }
+
+      const locId =
+        liveTx.type === TxType.PURCHASE || liveTx.type === TxType.OPENING || liveTx.type === TxType.RETURN
+          ? liveTx.destLocationId
+          : liveTx.sourceLocationId;
+      const locName =
+        liveTx.type === TxType.PURCHASE || liveTx.type === TxType.OPENING || liveTx.type === TxType.RETURN
+          ? liveTx.destLocationName || locId || ''
+          : liveTx.sourceLocationName || locId || '';
+
+      if (!locId) {
+        throw new Error('CUSTOM_MOVE: লেনদেনের গুদাম লোকেশন পাওয়া যায়নি।');
+      }
+
+      const oldBalId = buildBalanceId(liveTx.itemId, locId, oldCo.id);
+      const newBalId = buildBalanceId(liveTx.itemId, locId, targetCo.id);
+      const qty = num(liveTx.qtyScaled);
       const oldBalRef = doc(db, 'stockBalances', oldBalId);
       const newBalRef = doc(db, 'stockBalances', newBalId);
-
-      const liveTxSnap = await tx.get(txRef);
-      if (!liveTxSnap.exists()) throw new Error('লেনদেনটি পাওয়া যায়নি।');
-      const liveTx = liveTxSnap.data() as InventoryTransaction;
-      if (liveTx.status === TxStatus.REVERSED) throw new Error('লেনদেনটি আগেই রিভার্স হয়েছে।');
 
       const oldBalSnap = await tx.get(oldBalRef);
       const newBalSnap = await tx.get(newBalRef);
       if (!oldBalSnap.exists()) {
-        throw new Error('পুরোনো কোম্পানির স্টক ব্যালেন্স পাওয়া যায়নি।');
+        throw new Error('CUSTOM_MOVE: পুরোনো কোম্পানির স্টক ব্যালেন্স পাওয়া যায়নি।');
       }
       const oldCur = oldBalSnap.data() as StockBalance;
       const newExists = newBalSnap.exists();
       const newCur = newExists ? (newBalSnap.data() as StockBalance) : null;
 
+      debugContext = `tx=${t.id} | oldBal=${oldBalId}(v${num(oldCur.version)},co=${String(oldCur.companyId ?? 'none')}) | newBal=${newBalId}(exists=${newExists}) | role=${params.user.role}`;
+
       const stubItem: InventoryItem = {
-        id: t.itemId,
-        sku: (t.itemCode || oldCur.itemCode || t.itemId).slice(0, 64),
-        name: (t.itemName || oldCur.itemName || 'Item').slice(0, 160),
-        baseUnitCode: t.unit.slice(0, 24),
-        isReturnable: Boolean(t.isReturnable),
+        id: liveTx.itemId,
+        sku: (liveTx.itemCode || oldCur.itemCode || liveTx.itemId).slice(0, 64),
+        name: (liveTx.itemName || oldCur.itemName || 'Item').slice(0, 160),
+        baseUnitCode: liveTx.unit.slice(0, 24),
+        isReturnable: Boolean(liveTx.isReturnable),
         isActive: true,
         createdBy: params.user.uid,
       };
       const baseNew = newCur
         ? { ...newCur }
-        : (emptyBalanceBase(stubItem, locId, locName.slice(0, 140), newCo.id) as StockBalance);
+        : (emptyBalanceBase(stubItem, locId, locName.slice(0, 140), targetCo.id) as StockBalance);
 
+      const hasValidOldCo = oldCur.companyId === 'smsi' || oldCur.companyId === 'seaquant';
       const oldUpdate: Record<string, unknown> = {
-        ...(oldCur.companyId === undefined ? { companyId: oldCo.id, companyName: oldCo.name } : {}),
-        version: num(oldCur.version) + 1,
-        updatedAt: serverTimestamp(),
-      };
-      const newPatch: Record<string, unknown> = {
-        ...(!newExists ? baseNew : {}),
-        ...(!newExists ? { companyId: newCo.id, companyName: newCo.name } : {}),
-        version: newExists ? num(baseNew.version) + 1 : 1,
+        ...(!hasValidOldCo ? { companyId: oldCo.id, companyName: oldCo.name } : {}),
+        version: Math.max(1, num(oldCur.version)) + 1,
         updatedAt: serverTimestamp(),
       };
 
-      if (t.type === TxType.PURCHASE || t.type === TxType.OPENING) {
+      const hasValidNewCo = newCur?.companyId === 'smsi' || newCur?.companyId === 'seaquant';
+      const newPatch: Record<string, unknown> = !newExists
+        ? {
+            ...emptyBalanceBase(stubItem, locId, locName.slice(0, 140), targetCo.id),
+            version: 1,
+            updatedAt: serverTimestamp(),
+          }
+        : {
+            ...(!hasValidNewCo ? { companyId: targetCo.id, companyName: targetCo.name } : {}),
+            version: Math.max(1, num(baseNew.version)) + 1,
+            updatedAt: serverTimestamp(),
+          };
+
+      if (liveTx.type === TxType.PURCHASE || liveTx.type === TxType.OPENING) {
         const nextOldUsable = num(oldCur.usableScaled) - qty;
         if (nextOldUsable < 0) {
           throw new Error(
@@ -1357,31 +1384,31 @@ export async function reassignTransactionCompany(params: {
           );
         }
         oldUpdate.usableScaled = nextOldUsable;
-        newPatch.usableScaled = num(baseNew.usableScaled) + qty;
-        if (t.type === TxType.PURCHASE) {
+        newPatch.usableScaled = Math.max(0, num(baseNew.usableScaled) + qty);
+        if (liveTx.type === TxType.PURCHASE) {
           oldUpdate.purchasedScaled = Math.max(0, num(oldCur.purchasedScaled) - qty);
-          newPatch.purchasedScaled = num(baseNew.purchasedScaled) + qty;
+          newPatch.purchasedScaled = Math.max(0, num(baseNew.purchasedScaled) + qty);
         } else {
           oldUpdate.openingScaled = Math.max(0, num(oldCur.openingScaled) - qty);
-          newPatch.openingScaled = num(baseNew.openingScaled) + qty;
+          newPatch.openingScaled = Math.max(0, num(baseNew.openingScaled) + qty);
         }
-      } else if (t.type === TxType.ISSUE) {
+      } else if (liveTx.type === TxType.ISSUE) {
         const nextNewUsable = num(baseNew.usableScaled) - qty;
         if (nextNewUsable < 0) {
           throw new Error(
-            `INSUFFICIENT_MOVE: ${newCo.shortNameBn}-এ এই আইটেমের পর্যাপ্ত স্টক নেই। আগে সংশ্লিষ্ট ক্রয়/ওপেনিং এন্ট্রিটি ${newCo.shortNameBn}-এ নিন।`
+            `INSUFFICIENT_MOVE: ${targetCo.shortNameBn}-এ এই আইটেমের পর্যাপ্ত স্টক নেই। আগে সংশ্লিষ্ট ক্রয়/ওপেনিং এন্ট্রিটি ${targetCo.shortNameBn}-এ নিন।`
           );
         }
-        oldUpdate.usableScaled = num(oldCur.usableScaled) + qty;
+        oldUpdate.usableScaled = Math.max(0, num(oldCur.usableScaled) + qty);
         oldUpdate.issuedScaled = Math.max(0, num(oldCur.issuedScaled) - qty);
         newPatch.usableScaled = nextNewUsable;
-        newPatch.issuedScaled = num(baseNew.issuedScaled) + qty;
-        if (t.isReturnable) {
+        newPatch.issuedScaled = Math.max(0, num(baseNew.issuedScaled) + qty);
+        if (liveTx.isReturnable) {
           oldUpdate.outstandingReturnableScaled = Math.max(0, num(oldCur.outstandingReturnableScaled) - qty);
-          newPatch.outstandingReturnableScaled = num(baseNew.outstandingReturnableScaled) + qty;
+          newPatch.outstandingReturnableScaled = Math.max(0, num(baseNew.outstandingReturnableScaled) + qty);
         }
-      } else if (t.type === TxType.RETURN) {
-        const isDmg = t.condition === 'damaged' || t.condition === 'unusable';
+      } else if (liveTx.type === TxType.RETURN) {
+        const isDmg = liveTx.condition === 'damaged' || liveTx.condition === 'unusable';
         if (isDmg) {
           const nextOldDmg = num(oldCur.damagedBucketScaled) - qty;
           if (nextOldDmg < 0) {
@@ -1389,8 +1416,8 @@ export async function reassignTransactionCompany(params: {
           }
           oldUpdate.damagedBucketScaled = nextOldDmg;
           oldUpdate.returnedDamagedScaled = Math.max(0, num(oldCur.returnedDamagedScaled) - qty);
-          newPatch.damagedBucketScaled = num(baseNew.damagedBucketScaled) + qty;
-          newPatch.returnedDamagedScaled = num(baseNew.returnedDamagedScaled) + qty;
+          newPatch.damagedBucketScaled = Math.max(0, num(baseNew.damagedBucketScaled) + qty);
+          newPatch.returnedDamagedScaled = Math.max(0, num(baseNew.returnedDamagedScaled) + qty);
         } else {
           const nextOldUsable = num(oldCur.usableScaled) - qty;
           if (nextOldUsable < 0) {
@@ -1398,30 +1425,30 @@ export async function reassignTransactionCompany(params: {
           }
           oldUpdate.usableScaled = nextOldUsable;
           oldUpdate.returnedGoodScaled = Math.max(0, num(oldCur.returnedGoodScaled) - qty);
-          newPatch.usableScaled = num(baseNew.usableScaled) + qty;
-          newPatch.returnedGoodScaled = num(baseNew.returnedGoodScaled) + qty;
+          newPatch.usableScaled = Math.max(0, num(baseNew.usableScaled) + qty);
+          newPatch.returnedGoodScaled = Math.max(0, num(baseNew.returnedGoodScaled) + qty);
         }
       } else {
         // DAMAGE, LOST, UNUSABLE, CONSUMED, WRITE_OFF
         const nextNewUsable = num(baseNew.usableScaled) - qty;
         if (nextNewUsable < 0) {
           throw new Error(
-            `INSUFFICIENT_MOVE: ${newCo.shortNameBn}-এ পর্যাপ্ত স্টক নেই। আগে ক্রয়/ওপেনিং এন্ট্রিটি সরান।`
+            `INSUFFICIENT_MOVE: ${targetCo.shortNameBn}-এ পর্যাপ্ত স্টক নেই। আগে ক্রয়/ওপেনিং এন্ট্রিটি সরান।`
           );
         }
-        oldUpdate.usableScaled = num(oldCur.usableScaled) + qty;
+        oldUpdate.usableScaled = Math.max(0, num(oldCur.usableScaled) + qty);
         newPatch.usableScaled = nextNewUsable;
-        if (t.type === TxType.DAMAGE || t.type === TxType.UNUSABLE) {
+        if (liveTx.type === TxType.DAMAGE || liveTx.type === TxType.UNUSABLE) {
           oldUpdate.damagedScaled = Math.max(0, num(oldCur.damagedScaled) - qty);
           oldUpdate.damagedBucketScaled = Math.max(0, num(oldCur.damagedBucketScaled) - qty);
-          newPatch.damagedScaled = num(baseNew.damagedScaled) + qty;
-          newPatch.damagedBucketScaled = num(baseNew.damagedBucketScaled) + qty;
-        } else if (t.type === TxType.LOST || t.type === TxType.WRITE_OFF) {
+          newPatch.damagedScaled = Math.max(0, num(baseNew.damagedScaled) + qty);
+          newPatch.damagedBucketScaled = Math.max(0, num(baseNew.damagedBucketScaled) + qty);
+        } else if (liveTx.type === TxType.LOST || liveTx.type === TxType.WRITE_OFF) {
           oldUpdate.lostScaled = Math.max(0, num(oldCur.lostScaled) - qty);
-          newPatch.lostScaled = num(baseNew.lostScaled) + qty;
+          newPatch.lostScaled = Math.max(0, num(baseNew.lostScaled) + qty);
         } else {
           oldUpdate.consumedScaled = Math.max(0, num(oldCur.consumedScaled) - qty);
-          newPatch.consumedScaled = num(baseNew.consumedScaled) + qty;
+          newPatch.consumedScaled = Math.max(0, num(baseNew.consumedScaled) + qty);
         }
       }
 
@@ -1433,21 +1460,21 @@ export async function reassignTransactionCompany(params: {
       }
 
       const txUpdate: Record<string, unknown> = {
-        companyId: newCo.id,
-        companyName: newCo.name,
+        companyId: targetCo.id,
+        companyName: targetCo.name,
         updatedAt: serverTimestamp(),
       };
       if (params.reason?.trim()) {
-        txUpdate.notes = `${t.notes ? t.notes + ' | ' : ''}কোম্পানি পরিবর্তন (${oldCo.code}→${newCo.code}): ${params.reason.trim()}`.slice(0, 600);
+        txUpdate.notes = `${liveTx.notes ? liveTx.notes + ' | ' : ''}কোম্পানি পরিবর্তন (${oldCo.code}→${targetCo.code}): ${params.reason.trim()}`.slice(0, 600);
       }
 
       tx.update(txRef, txUpdate);
     });
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith('INSUFFICIENT_MOVE:')) {
-      throw new Error(err.message.replace('INSUFFICIENT_MOVE:', '').trim());
+    if (err instanceof Error && (err.message.startsWith('INSUFFICIENT_MOVE:') || err.message.startsWith('CUSTOM_MOVE:'))) {
+      throw new Error(err.message.replace(/^(INSUFFICIENT_MOVE:|CUSTOM_MOVE:)/, '').trim());
     }
-    handleFirestoreError(err, OperationType.WRITE, `transactions/${t.id}`);
+    handleFirestoreError(err, OperationType.WRITE, `move:${debugContext}`);
   }
 
   await logAudit({
@@ -1455,10 +1482,10 @@ export async function reassignTransactionCompany(params: {
     action: 'TRANSACTION_COMPANY_CHANGED',
     entityType: 'transaction',
     entityId: t.id,
-    prevValue: oldCo.name,
-    newValue: newCo.name,
+    prevValue: resolvedOldCo.name,
+    newValue: targetCo.name,
     reason: params.reason || 'Company reassignment',
-    summary: `কোম্পানি পরিবর্তন: ${t.txNumber} (${t.itemName}) [${oldCo.shortName} → ${newCo.shortName}]`,
+    summary: `কোম্পানি পরিবর্তন: ${t.txNumber} (${t.itemName}) [${resolvedOldCo.shortName} → ${targetCo.shortName}]`,
   });
 }
 

@@ -31,6 +31,7 @@ export const EditTransactionModal: React.FC<Props> = ({ txRecord, user, onClose,
 
   const [tab, setTab] = useState<'edit' | 'company'>('company');
   const [busy, setBusy] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
   // Company reassignment fields
   const [newCompanyId, setNewCompanyId] = useState<CompanyId>(
@@ -55,6 +56,7 @@ export const EditTransactionModal: React.FC<Props> = ({ txRecord, user, onClose,
   const handleMoveCompany = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
+    setFormError(null);
     try {
       await reassignTransactionCompany({
         user,
@@ -72,7 +74,9 @@ export const EditTransactionModal: React.FC<Props> = ({ txRecord, user, onClose,
       );
       onClose();
     } catch (err) {
-      showToast('error', getFriendlyBnError(err, lang));
+      const msg = getFriendlyBnError(err, lang);
+      setFormError(msg);
+      showToast('error', msg);
     } finally {
       setBusy(false);
     }
@@ -81,6 +85,7 @@ export const EditTransactionModal: React.FC<Props> = ({ txRecord, user, onClose,
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
+    setFormError(null);
     try {
       await editTransactionDetails({
         user,
@@ -102,7 +107,9 @@ export const EditTransactionModal: React.FC<Props> = ({ txRecord, user, onClose,
       );
       onClose();
     } catch (err) {
-      showToast('error', getFriendlyBnError(err, lang));
+      const msg = getFriendlyBnError(err, lang);
+      setFormError(msg);
+      showToast('error', msg);
     } finally {
       setBusy(false);
     }
@@ -145,7 +152,10 @@ export const EditTransactionModal: React.FC<Props> = ({ txRecord, user, onClose,
           <div className="grid grid-cols-2 gap-1 p-1 bg-[var(--surface-muted)] rounded-lg text-xs font-semibold">
             <button
               type="button"
-              onClick={() => setTab('company')}
+              onClick={() => {
+                setTab('company');
+                setFormError(null);
+              }}
               className={`py-2 rounded-md inline-flex items-center justify-center gap-1.5 cursor-pointer ${
                 tab === 'company'
                   ? 'bg-[var(--surface-bg)] text-slate-900 dark:text-white shadow-sm'
@@ -157,7 +167,10 @@ export const EditTransactionModal: React.FC<Props> = ({ txRecord, user, onClose,
             </button>
             <button
               type="button"
-              onClick={() => setTab('edit')}
+              onClick={() => {
+                setTab('edit');
+                setFormError(null);
+              }}
               className={`py-2 rounded-md inline-flex items-center justify-center gap-1.5 cursor-pointer ${
                 tab === 'edit'
                   ? 'bg-[var(--surface-bg)] text-slate-900 dark:text-white shadow-sm'
@@ -172,6 +185,11 @@ export const EditTransactionModal: React.FC<Props> = ({ txRecord, user, onClose,
 
         {/* Tab Body */}
         <div className="p-6">
+          {formError && (
+            <div className="mb-4 rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200 break-words select-text leading-relaxed">
+              {formError}
+            </div>
+          )}
           {tab === 'company' ? (
             canMoveCompany ? (
               <form onSubmit={(e) => void handleMoveCompany(e)} className="space-y-4">

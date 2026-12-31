@@ -90,15 +90,24 @@ export function getFriendlyBnError(error: unknown, lang: 'bn' | 'en' = 'bn'): st
   }
   if (raw.includes('permission-denied') || raw.includes('Missing or insufficient permissions')) {
     let pathHint = '';
+    let authHint = '';
     try {
-      const parsed = JSON.parse(raw) as { path?: string };
-      if (parsed?.path) pathHint = ` (${parsed.path})`;
+      const parsed = JSON.parse(raw) as {
+        path?: string;
+        authInfo?: { email?: string | null; emailVerified?: boolean | null };
+      };
+      if (parsed?.path) pathHint = ` [${parsed.path}]`;
+      if (parsed?.authInfo) {
+        const em = parsed.authInfo.email || 'unknown';
+        const ver = parsed.authInfo.emailVerified === false ? ' (email unverified)' : '';
+        authHint = ` | ${em}${ver}`;
+      }
     } catch {
       // ignore non-JSON errors
     }
     return lang === 'bn'
-      ? `সার্ভার অনুমতি দেয়নি${pathHint}। দয়া করে পেজটি একবার রিফ্রেশ করে আবার চেষ্টা করুন; সমস্যা থাকলে Admin-কে জানান।`
-      : `Permission denied by security rules${pathHint}. Please refresh the page and try again, or contact an Admin.`;
+      ? `সার্ভার অনুমতি দেয়নি${pathHint}${authHint}। অনুগ্রহ করে এই মেসেজের স্ক্রিনশট দিন।`
+      : `Permission denied${pathHint}${authHint}. Please share a screenshot of this message.`;
   }
   if (raw.includes('the client is offline') || raw.includes('network')) {
     return lang === 'bn'

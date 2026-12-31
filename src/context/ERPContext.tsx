@@ -217,9 +217,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const showToast = useCallback((type: ToastMsg['type'], message: string) => {
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setToasts((prev) => [...prev.slice(-3), { id, type, message }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+    setTimeout(
+      () => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      },
+      type === 'error' ? 10000 : 4500
+    );
   }, []);
 
   const refreshOfflineDrafts = useCallback(async () => {
