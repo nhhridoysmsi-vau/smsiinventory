@@ -619,8 +619,17 @@ service cloud.firestore {
             && incoming().returnedQtyScaled <= existing().qtyScaled
             && incoming().diff(existing()).affectedKeys().hasOnly(['returnedQtyScaled', 'updatedAt'])
           )
+          // Admin removing a linked material return can decrement returnedQtyScaled safely
+          || (
+            isAdmin()
+            && existing().type == 'issue'
+            && incoming().returnedQtyScaled is number
+            && incoming().returnedQtyScaled >= 0
+            && incoming().returnedQtyScaled <= existing().qtyScaled
+            && incoming().diff(existing()).affectedKeys().hasOnly(['returnedQtyScaled', 'updatedAt'])
+          )
         );
-      allow delete: if false;
+      allow delete: if isValidId(txId) && isAdmin();
     }
 
     // -------------------------------------------------------------------------

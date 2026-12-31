@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Building2, Pencil, X } from 'lucide-react';
+import { Building2, Pencil, Trash2, X } from 'lucide-react';
 import { CompanyId, InventoryTransaction, TxStatus, TxType, UserProfile } from '../types/erp';
 import { tr, TX_TYPE_LABELS } from '../i18n/translations';
 import { useERP } from '../context/ERPContext';
@@ -15,9 +15,10 @@ interface Props {
   txRecord: InventoryTransaction;
   user: UserProfile;
   onClose: () => void;
+  onRequestDelete?: () => void;
 }
 
-export const EditTransactionModal: React.FC<Props> = ({ txRecord, user, onClose }) => {
+export const EditTransactionModal: React.FC<Props> = ({ txRecord, user, onClose, onRequestDelete }) => {
   const { lang, showToast } = useERP();
   const currentCoId = normalizeCompanyId(txRecord.companyId);
   const currentCo = getCompanyMeta(currentCoId);
@@ -365,23 +366,38 @@ export const EditTransactionModal: React.FC<Props> = ({ txRecord, user, onClose 
                 )}
               </div>
 
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="px-4 py-2 rounded-lg border border-[var(--border-subtle)] text-xs cursor-pointer"
-                >
-                  {tr(lang, 'বাতিল', 'Cancel')}
-                </button>
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className="px-4 py-2 rounded-lg bg-[#064E3B] text-white text-xs font-semibold hover:bg-[#043B2D] cursor-pointer disabled:opacity-50"
-                >
-                  {busy
-                    ? tr(lang, 'সেভ হচ্ছে...', 'Saving...')
-                    : tr(lang, 'সংশোধন সেভ করুন', 'Save Changes')}
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                {onRequestDelete ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onRequestDelete();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {tr(lang, 'স্থায়ীভাবে ডিলিট করুন', 'Delete Entry')}
+                  </button>
+                ) : <span />}
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="px-4 py-2 rounded-lg border border-[var(--border-subtle)] text-xs cursor-pointer"
+                  >
+                    {tr(lang, 'বাতিল', 'Cancel')}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="px-4 py-2 rounded-lg bg-[#064E3B] text-white text-xs font-semibold hover:bg-[#043B2D] cursor-pointer disabled:opacity-50"
+                  >
+                    {busy
+                      ? tr(lang, 'সেভ হচ্ছে...', 'Saving...')
+                      : tr(lang, 'সংশোধন সেভ করুন', 'Save Changes')}
+                  </button>
+                </div>
               </div>
             </form>
           )}

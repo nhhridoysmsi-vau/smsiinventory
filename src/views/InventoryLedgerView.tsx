@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
-import { Search, Download, Plus, SlidersHorizontal, ArrowUpDown, RotateCcw, Pencil, X } from 'lucide-react';
+import { Search, Download, Plus, SlidersHorizontal, ArrowUpDown, RotateCcw, Pencil, Trash2, X } from 'lucide-react';
 import { db, getFriendlyBnError } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useERP } from '../context/ERPContext';
@@ -14,7 +14,11 @@ import {
   makeSafeId,
   normalizeCompanyId,
 } from '../utils/units';
-import { postOpeningStock, reversePostedTransaction } from '../services/inventoryEngine';
+import {
+  deleteTransactionPermanently,
+  postOpeningStock,
+  reversePostedTransaction,
+} from '../services/inventoryEngine';
 import { exportRowsToXLSX, mapTransactionRowsForExport } from '../services/exportService';
 import { CompanyPicker } from '../components/CompanyPicker';
 import { EditTransactionModal } from '../components/EditTransactionModal';
@@ -91,6 +95,9 @@ export const InventoryLedgerView: React.FC = () => {
   const [corrReason, setCorrReason] = useState('');
   // Edit / Company Reassignment modal (Admin)
   const [editTx, setEditTx] = useState<InventoryTransaction | null>(null);
+  // Permanent Delete modal (Admin)
+  const [deleteTx, setDeleteTx] = useState<InventoryTransaction | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
 
   const warehouses = useMemo(
     () => masterData.filter((m) => (m.type === MasterType.WAREHOUSE || m.type === MasterType.OFFICE) && m.isActive),
@@ -214,6 +221,33 @@ export const InventoryLedgerView: React.FC = () => {
       }
       setCorrTx(null);
       setCorrReason('');
+    } catch (err) {
+      showToast('error', getFriendlyBnError(err, lang));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!profile || !isAdmin || !deleteTx) return;
+    setBusy(true);
+    try {
+      await deleteTransactionPermanently({
+        user: profile,
+        txRecord: deleteTx,
+        reason: deleteReason.trim(),
+      });
+      showToast(
+        'success',
+        tr(
+          lang,
+          'ভুল লেনদেনটি স্থায়ীভাবে ডিলিট করা হয়েছে ও স্টক ব্যালেন্স সমন্বয় হয়েছে।',
+          'Entry permanently deleted and stock balance updated.'
+        )
+      );
+      setDeleteTx(null);
+      setDeleteReason('');
     } catch (err) {
       showToast('error', getFriendlyBnError(err, lang));
     } finally {
@@ -410,8 +444,8 @@ export const InventoryLedgerView: React.FC = () => {
               <span>
                 {tr(
                   lang,
-                  'আগের এন্ট্রিগুলো কোম্পানি অনুযায়ী ভাগ করতে বা তথ্য ভুল ঠিক করতে প্রতিটি সারির পেন্সিল (এডিট / কোম্পানি) বাটনে ক্লিক করুন। পরিমাণ ভুল হলে রিভার্স বাটনে বাতিল করে নতুন এন্ট্রি দিন।',
-                  'Click the Edit/Company icon on any row to move older entries between San Marine & Seaquant or edit details. Use Reverse to cancel wrong quantities.'
+                  'যেকোনো সারির পেন্সিল (এডিট / কোম্পানি), ঘূর্ণন (রিভার্স) অথবা লাল ডিলিট (ট্র্যাশ) বাটন দিয়ে ভুল এন্ট্রি ঠিক বা স্থায়ীভাবে মুছে ফেলুন।',
+                  'Use Edit/Company (pencil), Reverse, or Delete (trash) on any row to fix, move between companies, or permanently delete a wrong entry.'
                 )}
               </span>
             </div>
@@ -438,7 +472,11 @@ export const InventoryLedgerView: React.FC = () => {
                   {visibleCols.includes('party') && <th className="px-3 py-3 text-left font-medium">{tr(lang, 'ভেসেল/ঘাট/সাপ্লায়ার', 'Party / Vessel')}</th>}
                   {visibleCols.includes('status') && <th className="px-3 py-3 text-left font-medium">{tr(lang, 'অবস্থা', 'Status')}</th>}
                   {visibleCols.includes('creator') && <th className="px-3 py-3 text-left font-medium">{tr(lang, 'এন্ট্রিকারী', 'By')}</th>}
-                  {isStaff && <th className="px-3 py-3 text-right font-medium">{tr(lang, 'সংশোধন', 'Fix')}</th>}
+                  {isStaff && (
+                    <th className="sticky right-0 bg-slate-50 dark:bg-slate-900 px-3 py-3 text-right font-semibold shadow-[-4px_0_6px_-4px_rgba(0,0,0,0.12)]">
+                      {tr(lang, 'সংশোধন / ডিলিট', 'Actions')}
+                    </th>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -465,14 +503,14 @@ export const InventoryLedgerView: React.FC = () => {
                         {visibleCols.includes('status') && <td className="px-3 py-2.5">{TX_STATUS_LABELS[t.status][lang]}</td>}
                         {visibleCols.includes('creator') && <td className="px-3 py-2.5">{t.createdByName || '—'}</td>}
                         {isStaff && (
-                          <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                          <td className="sticky right-0 bg-[var(--surface-bg)] px-3 py-2.5 text-right whitespace-nowrap shadow-[-4px_0_6px_-4px_rgba(0,0,0,0.08)]">
                             <div className="inline-flex items-center gap-1">
                               {isAdmin && t.status !== TxStatus.REVERSED && (
                                 <button
                                   type="button"
                                   onClick={() => setEditTx(t)}
                                   title={tr(lang, 'এডিট / কোম্পানি বদলান', 'Edit / Change Company')}
-                                  className="p-1 text-sky-700 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-900/30 rounded cursor-pointer"
+                                  className="p-1.5 text-sky-700 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-900/30 rounded cursor-pointer"
                                 >
                                   <Pencil className="h-3.5 w-3.5" />
                                 </button>
@@ -482,9 +520,22 @@ export const InventoryLedgerView: React.FC = () => {
                                   type="button"
                                   onClick={() => setCorrTx(t)}
                                   title={isAdmin ? tr(lang, 'রিভার্স / বাতিল করুন', 'Reverse / Cancel') : tr(lang, 'সংশোধন আবেদন', 'Request Correction')}
-                                  className="p-1 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-900/30 rounded cursor-pointer"
+                                  className="p-1.5 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-900/30 rounded cursor-pointer"
                                 >
                                   <RotateCcw className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                              {isAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDeleteTx(t);
+                                    setDeleteReason('');
+                                  }}
+                                  title={tr(lang, 'স্থায়ীভাবে ডিলিট করুন', 'Delete Permanently')}
+                                  className="p-1.5 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-900/30 rounded cursor-pointer"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
                                 </button>
                               )}
                             </div>
@@ -574,7 +625,95 @@ export const InventoryLedgerView: React.FC = () => {
           txRecord={editTx}
           user={profile}
           onClose={() => setEditTx(null)}
+          onRequestDelete={() => {
+            setDeleteTx(editTx);
+            setDeleteReason('');
+          }}
         />
+      )}
+
+      {/* Admin Permanent Delete Confirmation Modal */}
+      {deleteTx && profile && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+          onClick={() => setDeleteTx(null)}
+        >
+          <form
+            onSubmit={(e) => void handleDeleteSubmit(e)}
+            onClick={(e) => e.stopPropagation()}
+            className="erp-modal w-full max-w-md rounded-2xl p-6 space-y-4 animate-erp-in"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-rose-700 dark:text-rose-400">
+                  {tr(lang, 'ভুল এন্ট্রি স্থায়ীভাবে ডিলিট করুন', 'Permanently Delete Entry')}
+                </h3>
+                <p className="text-xs text-slate-500 mt-1">
+                  <span className="font-mono">{deleteTx.txNumber}</span> · {TX_TYPE_LABELS[deleteTx.type][lang]} ·{' '}
+                  {getCompanyMeta(deleteTx.companyId).shortNameBn}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteTx(null)}
+                className="p-1 rounded-lg hover:bg-[var(--surface-muted)] cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/50 p-3.5 text-xs space-y-1">
+              <div className="font-bold text-slate-900 dark:text-white">
+                {deleteTx.itemName} — {formatQty(deleteTx.qtyScaled, deleteTx.unit, lang)}
+              </div>
+              <p className="text-rose-800 dark:text-rose-300 leading-relaxed">
+                {deleteTx.status === TxStatus.REVERSED
+                  ? tr(
+                      lang,
+                      'এই এন্ট্রিটি আগেই রিভার্স করা আছে — এটি শুধু তালিকা থেকে মুছে যাবে, স্টক ব্যালেন্সে আর পরিবর্তন হবে না।',
+                      'This entry is already reversed — it will be removed without adjusting stock balances again.'
+                    )
+                  : tr(
+                      lang,
+                      'ডিলিট করলে এই এন্ট্রিটি স্থায়ীভাবে মুছে যাবে এবং সংশ্লিষ্ট স্টক ব্যালেন্স স্বয়ংক্রিয়ভাবে আগের অবস্থায় ফিরে যাবে। (অডিট লগে রেকর্ড থাকবে।)',
+                      'Deleting removes this entry permanently and automatically rolls back its stock balance impact (recorded in Audit Log).'
+                    )}
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                {tr(lang, 'ডিলিটের কারণ (ঐচ্ছিক)', 'Reason for delete (optional)')}
+              </label>
+              <input
+                value={deleteReason}
+                onChange={(e) => setDeleteReason(e.target.value)}
+                placeholder={tr(lang, 'যেমন: ডাবল এন্ট্রি হয়ে গিয়েছিল', 'e.g., Duplicate or wrong entry')}
+                className="w-full rounded-lg border border-[var(--border-subtle)] bg-transparent px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setDeleteTx(null)}
+                className="px-4 py-2 rounded-lg border border-[var(--border-subtle)] text-xs cursor-pointer"
+              >
+                {tr(lang, 'বাতিল', 'Cancel')}
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {busy
+                  ? tr(lang, 'ডিলিট হচ্ছে...', 'Deleting...')
+                  : tr(lang, 'হ্যাঁ, স্থায়ীভাবে ডিলিট করুন', 'Yes, Delete Permanently')}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );

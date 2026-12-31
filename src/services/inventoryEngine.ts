@@ -1462,6 +1462,178 @@ export async function reassignTransactionCompany(params: {
   });
 }
 
+export async function deleteTransactionPermanently(params: {
+  user: UserProfile;
+  txRecord: InventoryTransaction;
+  reason?: string;
+}): Promise<void> {
+  const t = params.txRecord;
+  const co = getCompanyMeta(t.companyId);
+  const qty = num(t.qtyScaled);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const origRef = doc(db, 'transactions', t.id);
+      const origSnap = await tx.get(origRef);
+      if (!origSnap.exists()) {
+        throw new Error('NOT_FOUND: এই লেনদেনটি আগেই ডিলিট করা হয়েছে।');
+      }
+      const live = origSnap.data() as InventoryTransaction;
+
+      // If already reversed or a reversal log entry itself, remove cleanly without double-adjusting balances
+      if (live.status === TxStatus.REVERSED || live.type === TxType.REVERSAL || live.type === TxType.ADJUSTMENT) {
+        tx.delete(origRef);
+        return;
+      }
+
+      if (live.type === TxType.TRANSFER) {
+        if (!live.sourceLocationId || !live.destLocationId) {
+          throw new Error('CUSTOM: ট্রান্সফারের গুদাম তথ্য পাওয়া যায়নি।');
+        }
+        const srcBalRef = doc(db, 'stockBalances', buildBalanceId(live.itemId, live.sourceLocationId, co.id));
+        const dstBalRef = doc(db, 'stockBalances', buildBalanceId(live.itemId, live.destLocationId, co.id));
+        const [srcSnap, dstSnap] = await Promise.all([tx.get(srcBalRef), tx.get(dstBalRef)]);
+        if (dstSnap.exists()) {
+          const dstCur = dstSnap.data() as StockBalance;
+          const nextDst = num(dstCur.usableScaled) - qty;
+          if (nextDst < 0) {
+            throw new Error('CUSTOM: এই ট্রান্সফারের মাল গন্তব্য গুদাম থেকে আগেই খরচ হয়েছে—আগে সেটি ডিলিট/রিভার্স করুন।');
+          }
+          tx.update(dstBalRef, {
+            ...(!dstCur.companyId ? { companyId: co.id, companyName: co.name } : {}),
+            usableScaled: nextDst,
+            transferInScaled: Math.max(0, num(dstCur.transferInScaled) - qty),
+            version: num(dstCur.version) + 1,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        if (srcSnap.exists()) {
+          const srcCur = srcSnap.data() as StockBalance;
+          tx.update(srcBalRef, {
+            ...(!srcCur.companyId ? { companyId: co.id, companyName: co.name } : {}),
+            usableScaled: num(srcCur.usableScaled) + qty,
+            transferOutScaled: Math.max(0, num(srcCur.transferOutScaled) - qty),
+            version: num(srcCur.version) + 1,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        tx.delete(origRef);
+        return;
+      }
+
+      const locId =
+        live.type === TxType.PURCHASE || live.type === TxType.OPENING || live.type === TxType.RETURN
+          ? live.destLocationId
+          : live.sourceLocationId;
+
+      if (locId) {
+        const balRef = doc(db, 'stockBalances', buildBalanceId(live.itemId, locId, co.id));
+        const balSnap = await tx.get(balRef);
+
+        // If deleting a linked RETURN, also read parent ISSUE first (all reads before writes!)
+        let parentIssueRef: ReturnType<typeof doc> | null = null;
+        let parentIssueCur: InventoryTransaction | null = null;
+        if (live.type === TxType.RETURN && live.refTxId) {
+          parentIssueRef = doc(db, 'transactions', live.refTxId);
+          const pSnap = await tx.get(parentIssueRef);
+          if (pSnap.exists()) {
+            parentIssueCur = pSnap.data() as InventoryTransaction;
+          }
+        }
+
+        if (live.type === TxType.ISSUE && num(live.returnedQtyScaled) > 0) {
+          throw new Error('CUSTOM: এই ইস্যুর বিপরীতে আগেই রিটার্ন এন্ট্রি রয়েছে—আগে সংশ্লিষ্ট রিটার্ন এন্ট্রিটি ডিলিট করুন।');
+        }
+
+        if (balSnap.exists()) {
+          const cur = balSnap.data() as StockBalance;
+          const balPatch: Record<string, unknown> = {
+            ...(!cur.companyId ? { companyId: co.id, companyName: co.name } : {}),
+            version: num(cur.version) + 1,
+            updatedAt: serverTimestamp(),
+          };
+
+          if (live.type === TxType.PURCHASE || live.type === TxType.OPENING) {
+            const nextUsable = num(cur.usableScaled) - qty;
+            if (nextUsable < 0) {
+              throw new Error(
+                'CUSTOM: এই ক্রয়ের কিছু মাল আগেই ইস্যু বা খরচ করা হয়েছে—আগে সংশ্লিষ্ট ইস্যু/খরচ এন্ট্রিটি ডিলিট বা রিভার্স করুন।'
+              );
+            }
+            balPatch.usableScaled = nextUsable;
+            if (live.type === TxType.PURCHASE) {
+              balPatch.purchasedScaled = Math.max(0, num(cur.purchasedScaled) - qty);
+            } else {
+              balPatch.openingScaled = Math.max(0, num(cur.openingScaled) - qty);
+            }
+          } else if (live.type === TxType.ISSUE) {
+            balPatch.usableScaled = num(cur.usableScaled) + qty;
+            balPatch.issuedScaled = Math.max(0, num(cur.issuedScaled) - qty);
+            if (live.isReturnable) {
+              balPatch.outstandingReturnableScaled = Math.max(0, num(cur.outstandingReturnableScaled) - qty);
+            }
+          } else if (live.type === TxType.RETURN) {
+            const isDmg = live.condition === 'damaged' || live.condition === 'unusable';
+            if (isDmg) {
+              const nextDmg = num(cur.damagedBucketScaled) - qty;
+              if (nextDmg < 0) {
+                throw new Error('CUSTOM: ক্ষতিগ্রস্ত ব্যালেন্স পর্যাপ্ত নেই, তাই ডিলিট করা যাচ্ছে না।');
+              }
+              balPatch.damagedBucketScaled = nextDmg;
+              balPatch.returnedDamagedScaled = Math.max(0, num(cur.returnedDamagedScaled) - qty);
+            } else {
+              const nextUsable = num(cur.usableScaled) - qty;
+              if (nextUsable < 0) {
+                throw new Error('CUSTOM: এই রিটার্নের মাল আগেই ইস্যু হয়ে গেছে—আগে সেই ইস্যু এন্ট্রিটি ডিলিট করুন।');
+              }
+              balPatch.usableScaled = nextUsable;
+              balPatch.returnedGoodScaled = Math.max(0, num(cur.returnedGoodScaled) - qty);
+            }
+            balPatch.outstandingReturnableScaled = num(cur.outstandingReturnableScaled) + qty;
+          } else {
+            // DAMAGE / LOST / UNUSABLE / CONSUMED / WRITE_OFF
+            balPatch.usableScaled = num(cur.usableScaled) + qty;
+            if (live.type === TxType.DAMAGE || live.type === TxType.UNUSABLE) {
+              balPatch.damagedScaled = Math.max(0, num(cur.damagedScaled) - qty);
+              balPatch.damagedBucketScaled = Math.max(0, num(cur.damagedBucketScaled) - qty);
+            } else if (live.type === TxType.LOST || live.type === TxType.WRITE_OFF) {
+              balPatch.lostScaled = Math.max(0, num(cur.lostScaled) - qty);
+            } else {
+              balPatch.consumedScaled = Math.max(0, num(cur.consumedScaled) - qty);
+            }
+          }
+
+          tx.update(balRef, balPatch);
+        }
+
+        if (parentIssueRef && parentIssueCur) {
+          tx.update(parentIssueRef, {
+            returnedQtyScaled: Math.max(0, num(parentIssueCur.returnedQtyScaled) - qty),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      tx.delete(origRef);
+    });
+  } catch (err) {
+    if (err instanceof Error && (err.message.startsWith('CUSTOM:') || err.message.startsWith('NOT_FOUND:'))) {
+      throw new Error(err.message.replace(/^(CUSTOM:|NOT_FOUND:)/, '').trim());
+    }
+    handleFirestoreError(err, OperationType.DELETE, `transactions/${t.id}`);
+  }
+
+  await logAudit({
+    user: params.user,
+    action: 'TRANSACTION_DELETED',
+    entityType: 'transaction',
+    entityId: t.id,
+    prevValue: `${t.txNumber} | ${t.type} | ${t.itemName} | ${unscaleQty(qty)} ${t.unit} | ${co.name}`,
+    reason: params.reason?.trim() || 'Deleted wrong entry',
+    summary: `[${co.shortName}] ভুল লেনদেন ডিলিট করা হয়েছে: ${t.txNumber} (${t.itemName})`,
+  });
+}
+
 export function isMasterRecordReferenced(
   record: MasterRecord,
   items: InventoryItem[],
